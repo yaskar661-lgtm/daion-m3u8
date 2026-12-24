@@ -15,6 +15,24 @@ app = Flask(__name__)
 
 # --- Kanal tanımları (Türknet / ERCdn ERA tabanlı) ---
 CHANNELS: dict[str, dict[str, object]] = {
+    "tv8": {
+        "master_url": (
+            "https://tv8.daioncdn.net/tv8/tv8.m3u8"
+            "?app=7ddc255a-ef47-4e81-ab14-c0e5f2949788&ce=3"
+        ),
+        "era_base": "https://rkhubpaomb.turknet.ercdn.net/fwjkgpasof/",
+        "era_name": "tv8",
+        "era_slot_shift": 0,
+    },
+    "tv8bucuk": {
+        "master_url": (
+            "https://tv8.daioncdn.net/tv8bucuk/tv8bucuk.m3u8"
+            "?app=bf58ab52-4865-4c81-b223-26b41009801e&ce=3"
+        ),
+        "era_base": "https://rkhubpaomb.turknet.ercdn.net/fwjkgpasof/",
+        "era_name": "tv8bucuk",
+        "era_slot_shift": 0,
+    },
     "showtv": {
         "master_url": (
             "https://ciner.daioncdn.net/showtv/showtv.m3u8"
