@@ -1,0 +1,677 @@
+from __future__ import annotations
+
+from collections import OrderedDict
+from datetime import datetime, timezone
+from decimal import Decimal, ROUND_HALF_UP
+import math
+import re
+import threading
+import time
+from urllib.parse import quote, urljoin
+from flask import Flask, Response, abort, jsonify, redirect, request
+import requests
+
+app = Flask(__name__)
+
+# --- Kanal tanımları (Türknet / ERCdn ERA tabanlı) ---
+CHANNELS: dict[str, dict[str, object]] = {
+    "showtv": {
+        "master_url": (
+            "https://ciner.daioncdn.net/showtv/showtv.m3u8"
+            "?ce=3&app=4bc856ef-4c68-4a94-bc87-37dfaaa66558&st=RBzhSuGauna0OGld-DJUVA&e=1664766175&tv=1"
+        ),
+        "era_base": "https://rmtftbjlne.turknet.ercdn.net/bpeytmnqyp/",
+        "era_name": "showtv",
+        "era_slot_shift": 0,
+    },
+    "haberturktv": {
+        "master_url": (
+            "https://ciner.daioncdn.net/haberturktv/haberturktv.m3u8"
+            "?app=c98ab0b0-50cc-495b-bb37-778e91f5ff5b&ce=3"
+        ),
+        "era_base": "https://rmtftbjlne.turknet.ercdn.net/bpeytmnqyp/",
+        "era_name": "haberturktv",
+        "era_slot_shift": 0,
+    },
+    "bloomberght": {
+        "master_url": (
+            "https://ciner.daioncdn.net/bloomberght/bloomberght.m3u8"
+            "?app=201b9556-b11c-4d92-b264-f21fd24e9aaf"
+        ),
+        "era_base": "https://rmtftbjlne.turknet.ercdn.net/bpeytmnqyp/",
+        "era_name": "bloomberght",
+        "era_slot_shift": 0,
+    },
+    "htspor": {
+        "master_url": (
+            "https://ciner.daioncdn.net/ht-spor/ht-spor.m3u8"
+            "?app=web"
+        ),
+        "era_base": "https://rmtftbjlne.turknet.ercdn.net/bpeytmnqyp/",
+        "era_name": "ht-spor",
+        "era_slot_shift": 0,
+    },
+    "showturk": {
+        "master_url": (
+            "https://ciner.daioncdn.net/showturk/showturk.m3u8"
+            "?app=web"
+        ),
+        "era_base": "https://rmtftbjlne.turknet.ercdn.net/bpeytmnqyp/",
+        "era_name": "showturk",
+        "era_slot_shift": 0,
+    },
+}
+
+MAX_SEGMENTS = 0
+MASTER_TTL_SEC = 10.0
+VARIANT_TTL_SEC = 1.5
+STALE_MAX_SEC = 300.0
+NEG_COOLDOWN_SEC = 5.0
+SLOT_SECONDS = Decimal("10")
+SLOT_MS = 10_000
+MAX_SEQ_MAP = 2048
+HTTP_TIMEOUT = (2.0, 5.0)
+EPOCH_ZERO = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+HEADERS = {
+    "User-Agent": "Mozilla/5.0",
+    "Referer": "https://www.tv8.com.tr/",
+}
+
+QUALITY_MAP = {
+    "1080p": ("1920x1080", "2200000", "2000000"),
+    "720p": ("1280x720", "1050000", "950000"),
+    "480p": ("854x480", "850000", "700000"),
+    "360p": ("640x360", "550000", "500000"),
+}
+
+EXTINF_RE = re.compile(r"^#EXTINF:([0-9]+(?:\.[0-9]+)?)(?:,(.*))?$")
+ADV_PAIR_RE = re.compile(r"ADV-(?:IN|OUT|TYPE)=[^,\s]+", re.IGNORECASE)
+TARGET_DUR_RE = re.compile(r"^#EXT-X-TARGETDURATION:(\d+)")
+DISCONT_RE = re.compile(r"^#EXT-X-DISCONTINUITY$")
+PDT_LINE_RE = re.compile(r"^#EXT-X-PROGRAM-DATE-TIME:(.+)$")
+SCHEME_RE = re.compile(r"^https?://", re.IGNORECASE)
+URL_EPOCH_RE = re.compile(r"-(\d{10,})(?:_era)?\.ts(?:\?|$)", re.IGNORECASE)
+
+SESSION = requests.Session()
+SESSION.headers.update(HEADERS)
+
+STATE_LOCK = threading.Lock()
+IN_FLIGHT: set[str] = set()
+NEG_CACHE: dict[str, float] = {}
+MASTER_CACHE: dict[str, dict[str, object]] = {}
+VARIANT_CACHE: dict[tuple[str, str], tuple[float, float, str]] = {}
+VARIANT_LAST_GOOD_URL: dict[tuple[str, str], str] = {}
+SEQ_URL_MAP: OrderedDict[tuple[str, str, int], str] = OrderedDict()
+
+
+@app.after_request
+def add_cors_headers(response: Response) -> Response:
+    response.headers["Access-Control-Allow-Origin"] = "*"
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    response.headers["Access-Control-Allow-Headers"] = "*"
+    response.headers["Access-Control-Expose-Headers"] = "*"
+    return response
+
+
+def resolve_channel(raw: str | None) -> str:
+    key = (raw or "haberturktv").strip().lower()
+    return key if key in CHANNELS else "haberturktv"
+
+
+def get_era_base(channel: str) -> str:
+    raw = str(CHANNELS[resolve_channel(channel)].get("era_base") or "").strip()
+    return raw.rstrip("/") + "/" if raw else ""
+
+
+def get_era_name(channel: str) -> str:
+    ch = resolve_channel(channel)
+    return str(CHANNELS[ch].get("era_name") or ch).strip("/")
+
+
+def get_era_slot_shift(channel: str) -> int:
+    ch = resolve_channel(channel)
+    raw = CHANNELS[ch].get("era_slot_shift", 0)
+    try:
+        return int(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0
+
+
+def build_era_segment_url(channel: str, quality: str, seg_unix_by_ms: int) -> str | None:
+    base = get_era_base(channel)
+    if not base:
+        return None
+    name = get_era_name(channel)
+    q = quality if quality in QUALITY_MAP else "720p"
+    return f"{base}{name}/{name}-{q}-{seg_unix_by_ms}_era.ts"
+
+
+def is_crea_url(url: str) -> bool:
+    return "crea" in url.lower()
+
+
+def is_era_url(channel: str, url: str) -> bool:
+    base = get_era_base(channel)
+    if not base:
+        return False
+    return url.lower().startswith(base.lower())
+
+
+def extract_epoch_ms(seg_url: str, fallback_ms: int) -> int:
+    m = URL_EPOCH_RE.search(seg_url)
+    if not m:
+        return fallback_ms
+    raw_digits = m.group(1)
+    val = int(raw_digits)
+    return val if len(raw_digits) >= 12 else val * 1000
+
+
+def build_master_m3u8(channel: str) -> str:
+    ch = resolve_channel(channel)
+    lines = [
+        "#EXTM3U",
+        "#EXT-X-VERSION:3",
+        "#EXT-X-INDEPENDENT-SEGMENTS",
+    ]
+    for q, (res, bw, avg_bw) in QUALITY_MAP.items():
+        lines.append(
+            f"#EXT-X-STREAM-INF:PROGRAM-ID=4300,AVERAGE-BANDWIDTH={avg_bw},"
+            f"BANDWIDTH={bw},NAME={q},RESOLUTION={res}"
+        )
+        lines.append(f"{ch}_{q}.m3u8")
+    return "\n".join(lines) + "\n"
+
+
+def normalize_url(line: str, base_url: str) -> str:
+    cleaned = line.strip()
+    if SCHEME_RE.match(cleaned):
+        full = cleaned
+    else:
+        full = urljoin(base_url.rstrip("/") + "/", cleaned.lstrip("/"))
+    return full[:-1] if full.endswith("?") else full
+
+
+def fetch_text(url: str) -> str:
+    resp = SESSION.get(url, timeout=HTTP_TIMEOUT)
+    resp.raise_for_status()
+    return resp.text
+
+
+def get_master_and_variants(channel: str) -> tuple[str, dict[str, str]]:
+    ch = resolve_channel(channel)
+    master_url = str(CHANNELS[ch]["master_url"])
+    now = time.monotonic()
+
+    with STATE_LOCK:
+        entry = MASTER_CACHE.get(ch)
+        if entry is not None and entry["text"] is not None and now < float(entry["expires"]):  # type: ignore[arg-type]
+            return str(entry["text"]), dict(entry["variants"])  # type: ignore[arg-type]
+
+    try:
+        master_text = fetch_text(master_url)
+    except requests.RequestException:
+        with STATE_LOCK:
+            entry = MASTER_CACHE.get(ch)
+            if entry is not None and entry["text"] is not None:
+                return str(entry["text"]), dict(entry["variants"])  # type: ignore[arg-type]
+        raise
+
+    lines = [line.strip() for line in master_text.splitlines() if line.strip()]
+    variants: dict[str, str] = {}
+    fallback_url: str | None = None
+    master_base = master_url.rsplit("/", 1)[0] + "/"
+
+    for quality, (res, _, _) in QUALITY_MAP.items():
+        matched: str | None = None
+        for i, line in enumerate(lines):
+            if line.startswith("#EXT-X-STREAM-INF") and i + 1 < len(lines):
+                candidate = normalize_url(lines[i + 1], master_base)
+                if fallback_url is None:
+                    fallback_url = candidate
+                if f"RESOLUTION={res}" in line or f"NAME={quality}" in line:
+                    matched = candidate
+                    break
+        if matched is None and fallback_url is not None:
+            matched = fallback_url
+        if matched is not None:
+            variants[quality] = matched
+
+    with STATE_LOCK:
+        MASTER_CACHE[ch] = {
+            "expires": time.monotonic() + MASTER_TTL_SEC,
+            "text": master_text,
+            "variants": dict(variants),
+        }
+        for q, u in variants.items():
+            VARIANT_LAST_GOOD_URL[(ch, q)] = u
+
+    return master_text, variants
+
+
+def _get_variant_cached_swr(channel: str, quality: str) -> tuple[str, str]:
+    ch = resolve_channel(channel)
+    key = f"var:{ch}:{quality}"
+    cache_key = (ch, quality)
+
+    with STATE_LOCK:
+        last_url = VARIANT_LAST_GOOD_URL.get(cache_key)
+
+    _, variants = get_master_and_variants(ch)
+    variant_url = variants.get(quality) or last_url
+    if not variant_url:
+        raise ValueError(f"Varyant playlist bulunamadı: {ch} {quality}")
+
+    now = time.monotonic()
+    with STATE_LOCK:
+        neg_until = NEG_CACHE.get(key, 0.0)
+        cached = VARIANT_CACHE.get(cache_key)
+        stale: str | None = None
+        if cached is not None:
+            expires_at, stored_at, val = cached
+            if now < expires_at:
+                VARIANT_LAST_GOOD_URL[cache_key] = variant_url
+                return val, variant_url
+            if (now - stored_at) <= STALE_MAX_SEC:
+                stale = val
+        if now < neg_until and stale is not None:
+            return stale, variant_url
+        if now < neg_until and stale is None:
+            raise RuntimeError(f"cooldown active for {key}")
+        already_running = key in IN_FLIGHT
+        if not already_running:
+            IN_FLIGHT.add(key)
+
+    if already_running and stale is not None:
+        return stale, variant_url
+
+    def _refresh() -> None:
+        try:
+            raw = fetch_text(variant_url)
+            ts = time.monotonic()
+            with STATE_LOCK:
+                VARIANT_CACHE[cache_key] = (ts + VARIANT_TTL_SEC, ts, raw)
+                VARIANT_LAST_GOOD_URL[cache_key] = variant_url
+                NEG_CACHE.pop(key, None)
+        except Exception:
+            with STATE_LOCK:
+                NEG_CACHE[key] = time.monotonic() + NEG_COOLDOWN_SEC
+        finally:
+            with STATE_LOCK:
+                IN_FLIGHT.discard(key)
+
+    if stale is not None:
+        threading.Thread(target=_refresh, daemon=True).start()
+        return stale, variant_url
+
+    try:
+        raw = fetch_text(variant_url)
+        ts = time.monotonic()
+        with STATE_LOCK:
+            VARIANT_CACHE[cache_key] = (ts + VARIANT_TTL_SEC, ts, raw)
+            VARIANT_LAST_GOOD_URL[cache_key] = variant_url
+            NEG_CACHE.pop(key, None)
+        return raw, variant_url
+    except Exception:
+        with STATE_LOCK:
+            NEG_CACHE[key] = time.monotonic() + NEG_COOLDOWN_SEC
+            IN_FLIGHT.discard(key)
+        raise
+    finally:
+        with STATE_LOCK:
+            IN_FLIGHT.discard(key)
+
+
+def to_decimal_dur(raw: str | Decimal | float) -> Decimal:
+    return raw if isinstance(raw, Decimal) else Decimal(str(raw))
+
+
+def dur_to_ms(dur: Decimal) -> int:
+    return int((dur * Decimal(1000)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def parse_pdt_ms(val: str) -> int | None:
+    try:
+        dt = datetime.fromisoformat(val.strip().replace("Z", "+00:00"))
+        dt = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+        delta = dt - EPOCH_ZERO
+        return (delta.days * 86_400 + delta.seconds) * 1000 + (delta.microseconds // 1000)
+    except ValueError:
+        return None
+
+
+def format_ms_pdt(total_ms: int) -> str:
+    epoch_sec, rem_ms = divmod(total_ms, 1000)
+    dt = datetime.fromtimestamp(epoch_sec, tz=timezone.utc)
+    return f"{dt.strftime('%Y-%m-%dT%H:%M:%S')}.{rem_ms:03d}Z"
+
+
+def parse_extinf(line: str) -> tuple[Decimal, str]:
+    m = EXTINF_RE.match(line.strip())
+    if not m:
+        return SLOT_SECONDS, "no desc"
+    dur = to_decimal_dur(m.group(1))
+    rest = (m.group(2) or "").strip()
+    cleaned = ADV_PAIR_RE.sub("", rest)
+    cleaned = re.sub(r"\s*,\s*", ",", cleaned).strip(" ,")
+    desc = cleaned if cleaned else "no desc"
+    if "no desc" not in desc:
+        desc = f"{desc} no desc"
+    return dur, desc
+
+
+def format_extinf(dur: Decimal, desc: str) -> str:
+    return f"#EXTINF:{dur:.6f}, {desc}"
+
+
+def dedupe_consecutive_pdt(lines: list[str]) -> list[str]:
+    out: list[str] = []
+    last_pdt: str | None = None
+    for line in lines:
+        if line.startswith("#EXT-X-PROGRAM-DATE-TIME:"):
+            if line == last_pdt:
+                continue
+            last_pdt = line
+        elif line.startswith("#EXTINF:"):
+            last_pdt = None
+        out.append(line)
+    return out
+
+
+def collapse_adjacent_discontinuities(lines: list[str]) -> list[str]:
+    out: list[str] = []
+    prev_disc = False
+    for line in lines:
+        if DISCONT_RE.match(line.strip()):
+            if prev_disc:
+                continue
+            prev_disc = True
+            out.append("#EXT-X-DISCONTINUITY")
+            continue
+        if line.strip():
+            prev_disc = False
+        out.append(line)
+    return out
+
+
+def register_seq_urls(channel: str, quality: str, urls: list[str]) -> None:
+    ch = resolve_channel(channel)
+    with STATE_LOCK:
+        for seq, url in enumerate(urls, start=1):
+            key = (ch, quality, seq)
+            SEQ_URL_MAP[key] = url
+            SEQ_URL_MAP.move_to_end(key)
+        while len(SEQ_URL_MAP) > MAX_SEQ_MAP:
+            SEQ_URL_MAP.popitem(last=False)
+
+
+def splice_variant_with_era(
+    channel: str,
+    quality: str,
+    source_m3u8: str,
+    source_base_url: str,
+    max_segments: int = MAX_SEGMENTS,
+    use_302_routes: bool = False,
+) -> str:
+    ch = resolve_channel(channel)
+    slot_shift = get_era_slot_shift(ch)
+    src_lines = [ln.strip() for ln in source_m3u8.splitlines() if ln.strip()]
+
+    header: list[str] = []
+    items: list[tuple[list[str], Decimal, str, str, int | None]] = []
+    pending_prefix: list[str] = []
+    pending_pdt_ms: int | None = None
+    current_extinf: tuple[Decimal, str] | None = None
+    seen_segment = False
+
+    for ln in src_lines:
+        m_pdt = PDT_LINE_RE.match(ln)
+        if m_pdt:
+            parsed_ms = parse_pdt_ms(m_pdt.group(1))
+            if parsed_ms is not None:
+                pending_pdt_ms = parsed_ms
+            continue
+        if ln.startswith("#EXTINF:"):
+            seen_segment = True
+            dur, desc = parse_extinf(ln)
+            current_extinf = (dur, desc)
+            continue
+        if ln.startswith("#"):
+            if not seen_segment:
+                header.append(ln)
+            else:
+                pending_prefix.append(ln)
+            continue
+        if current_extinf is not None:
+            full_url = normalize_url(ln, source_base_url)
+            dur, desc = current_extinf
+            items.append((list(pending_prefix), dur, desc, full_url, pending_pdt_ms))
+            pending_prefix = []
+            pending_pdt_ms = None
+            current_extinf = None
+
+    out: list[str] = list(header)
+    cur_ms: int | None = None
+    last_normal_ms: int | None = None
+    last_normal_dur: Decimal | None = None
+    last_era_ms: int | None = None
+    in_era_block = False
+
+    for prefix, dur, desc, seg_url, pdt_ms in items:
+        dur_ms = dur_to_ms(dur)
+        if cur_ms is None:
+            cur_ms = pdt_ms if pdt_ms is not None else int(time.time() * 1000)
+
+        if is_crea_url(seg_url):
+            cleaned_prefix = [tag for tag in prefix if not DISCONT_RE.match(tag)]
+
+            anchor_ms = max(
+                pdt_ms or 0,
+                last_normal_ms or 0,
+                (last_era_ms + SLOT_MS) if last_era_ms is not None else 0,
+                cur_ms,
+            )
+            next_era_ms = ((anchor_ms // SLOT_MS) + slot_shift) * SLOT_MS
+            if last_normal_ms is not None and next_era_ms < last_normal_ms:
+                next_era_ms = last_normal_ms
+            next_era_ms = max(0, next_era_ms)
+
+            era_url = build_era_segment_url(ch, quality, next_era_ms)
+            chosen_url = era_url if era_url else seg_url
+
+            # İlk ERA segmentinde önceki normal segment < 10s ise: 10 - önceki süre
+            if not in_era_block and last_normal_dur is not None and Decimal("0") < last_normal_dur < SLOT_SECONDS:
+                era_dur = SLOT_SECONDS - last_normal_dur
+            else:
+                era_dur = SLOT_SECONDS
+            era_dur_ms = dur_to_ms(era_dur)
+
+            last_era_ms = next_era_ms
+            in_era_block = True
+
+            for tag in cleaned_prefix:
+                if tag not in out[-1:]:
+                    out.append(tag)
+
+            pdt_line = f"#EXT-X-PROGRAM-DATE-TIME:{format_ms_pdt(cur_ms)}"
+            if not out or out[-1] != pdt_line:
+                out.append(pdt_line)
+            out.append(format_extinf(era_dur, desc))
+            out.append(chosen_url)
+            cur_ms += era_dur_ms
+            continue
+
+        if is_era_url(ch, seg_url):
+            raw_era_ms = extract_epoch_ms(seg_url, fallback_ms=cur_ms)
+            if last_normal_ms is not None and raw_era_ms < last_normal_ms:
+                raw_era_ms = last_normal_ms
+
+            # İlk ERA segmentinde önceki normal segment < 10s ise: 10 - önceki süre
+            if not in_era_block and last_normal_dur is not None and Decimal("0") < last_normal_dur < SLOT_SECONDS:
+                era_dur = SLOT_SECONDS - last_normal_dur
+            else:
+                era_dur = dur
+            era_dur_ms = dur_to_ms(era_dur)
+
+            last_era_ms = raw_era_ms
+            in_era_block = True
+
+            for tag in prefix:
+                if not DISCONT_RE.match(tag) or tag not in out[-1:]:
+                    out.append(tag)
+
+            pdt_line = f"#EXT-X-PROGRAM-DATE-TIME:{format_ms_pdt(cur_ms)}"
+            if not out or out[-1] != pdt_line:
+                out.append(pdt_line)
+            out.append(format_extinf(era_dur, desc))
+            out.append(seg_url)
+            cur_ms += era_dur_ms
+            continue
+
+        # Normal yayına dönüş: ERA bloğu çıkışında koşulsuz discontinuity ve re-sync
+        normal_epoch_ms = extract_epoch_ms(seg_url, fallback_ms=cur_ms)
+        if in_era_block and last_era_ms is not None:
+            if abs(normal_epoch_ms - last_era_ms) >= SLOT_MS or not out or not DISCONT_RE.match(out[-1]):
+                out.append("#EXT-X-DISCONTINUITY")
+            cur_ms = pdt_ms if pdt_ms is not None else (last_era_ms + SLOT_MS)
+            in_era_block = False
+            last_era_ms = None
+        elif pdt_ms is not None:
+            cur_ms = pdt_ms
+
+        last_normal_ms = normal_epoch_ms
+        last_normal_dur = dur
+
+        for tag in prefix:
+            if not DISCONT_RE.match(tag) or tag not in out[-1:]:
+                out.append(tag)
+
+        pdt_line = f"#EXT-X-PROGRAM-DATE-TIME:{format_ms_pdt(cur_ms)}"
+        if not out or out[-1] != pdt_line:
+            out.append(pdt_line)
+        out.append(format_extinf(dur, desc))
+        out.append(seg_url)
+        cur_ms += dur_ms
+
+    out = collapse_adjacent_discontinuities(dedupe_consecutive_pdt(out))
+
+    max_dur = 10
+    for ln in out:
+        m = EXTINF_RE.match(ln)
+        if m:
+            max_dur = max(max_dur, math.ceil(float(m.group(1))))
+
+    for i, ln in enumerate(out):
+        m = TARGET_DUR_RE.match(ln)
+        if m:
+            out[i] = f"#EXT-X-TARGETDURATION:{max(int(m.group(1)), max_dur)}"
+
+    if max_segments > 0:
+        seg_positions = [i for i, ln in enumerate(out) if not ln.startswith("#")]
+        if len(seg_positions) > max_segments:
+            cut_pos = seg_positions[-max_segments]
+            header_end = next((i for i, ln in enumerate(out) if ln.startswith("#EXTINF:")), len(out))
+            out = dedupe_consecutive_pdt(out[:header_end] + out[cut_pos - 1 :])
+
+    if use_302_routes:
+        urls: list[str] = []
+        rewritten: list[str] = []
+        for ln in out:
+            if not ln.startswith("#"):
+                seq = len(urls) + 1
+                urls.append(ln)
+                rewritten.append(f"/{ch}/{ch}_{quality}_{seq}.ts?u={quote(ln, safe='')}")
+            else:
+                rewritten.append(ln)
+        register_seq_urls(ch, quality, urls)
+        out = rewritten
+
+    return "\n".join(out) + "\n"
+
+
+@app.route("/<path:subpath>", methods=["OPTIONS"])
+def cors_preflight(subpath: str):
+    return Response("", status=204)
+
+
+@app.route("/health")
+def health():
+    with STATE_LOCK:
+        return jsonify(
+            status="ok",
+            channels=list(CHANNELS.keys()),
+            era_bases={k: get_era_base(k) for k in CHANNELS},
+            variants_cached=[f"{k[0]}:{k[1]}" for k in VARIANT_CACHE.keys()],
+            seq_map_size=len(SEQ_URL_MAP),
+        )
+
+
+@app.route("/master.m3u8")
+def master_default():
+    return Response(build_master_m3u8("haberturktv"), mimetype="application/vnd.apple.mpegurl")
+
+
+@app.route("/<channel>/master.m3u8")
+def master_channel(channel: str):
+    if channel not in CHANNELS:
+        abort(404)
+    return Response(build_master_m3u8(channel), mimetype="application/vnd.apple.mpegurl")
+
+
+@app.route("/haberturktv_<quality>.m3u8", methods=["GET", "POST"])
+def variant_legacy(quality: str):
+    return variant_channel("haberturktv", quality, "haberturktv")
+
+
+@app.route("/<channel>/<ch_name>_<quality>.m3u8", methods=["GET", "POST"])
+def variant_channel(channel: str, quality: str, ch_name: str | None = None):
+    if channel not in CHANNELS or quality not in QUALITY_MAP:
+        abort(404)
+
+    raw_max = request.args.get("max_segments", "").strip()
+    max_segments = int(raw_max) if raw_max.isdigit() else MAX_SEGMENTS
+    use_302 = request.args.get("redirect") == "1"
+    posted = request.get_data(as_text=True).strip() if request.method == "POST" else ""
+
+    if posted:
+        source_m3u8 = posted
+        variant_base_url = str(CHANNELS[channel]["master_url"]).rsplit("/", 1)[0] + "/"
+    else:
+        try:
+            source_m3u8, variant_url = _get_variant_cached_swr(channel, quality)
+            variant_base_url = variant_url.rsplit("/", 1)[0] + "/"
+        except Exception as exc:
+            return Response(f"#EXTM3U\n#EXT-X-ERROR: {exc}\n", status=502)
+
+    rendered = splice_variant_with_era(
+        channel=channel,
+        quality=quality,
+        source_m3u8=source_m3u8,
+        source_base_url=variant_base_url,
+        max_segments=max_segments,
+        use_302_routes=use_302,
+    )
+    return Response(
+        rendered,
+        mimetype="application/vnd.apple.mpegurl",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.route("/<channel>/<ch_name>_<quality>_<int:sequence>.ts")
+def segment_redirect(channel: str, ch_name: str, quality: str, sequence: int):
+    if channel not in CHANNELS or quality not in QUALITY_MAP:
+        abort(404)
+
+    target = request.args.get("u", "").strip()
+    if not target:
+        with STATE_LOCK:
+            target = SEQ_URL_MAP.get((channel, quality, sequence), "")
+    if not target.startswith(("http://", "https://")):
+        abort(404)
+
+    return redirect(target, code=302)
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=5000, debug=False, threaded=True)
