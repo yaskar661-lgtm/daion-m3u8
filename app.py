@@ -423,6 +423,21 @@ def register_seq_urls(channel: str, quality: str, urls: list[str]) -> None:
             SEQ_URL_MAP.popitem(last=False)
 
 
+def _finalize_era_block_last_duration(
+    out: list[str],
+    era_extinf_indices: list[int],
+    first_era_dur: Decimal | None,
+) -> None:
+    if not era_extinf_indices or first_era_dur is None:
+        return
+    if Decimal("0") < first_era_dur < SLOT_SECONDS:
+        last_idx = era_extinf_indices[-1]
+        if 0 <= last_idx < len(out):
+            _, prev_desc = parse_extinf(out[last_idx])
+            complement_dur = SLOT_SECONDS - first_era_dur
+            out[last_idx] = format_extinf(complement_dur, prev_desc)
+
+
 def splice_variant_with_era(
     channel: str,
     quality: str,
@@ -471,11 +486,12 @@ def splice_variant_with_era(
     out: list[str] = list(header)
     cur_ms: int | None = None
     last_normal_ms: int | None = None
-    last_normal_dur: Decimal | None = None
     last_era_ms: int | None = None
     in_era_block = False
+    era_block_extinf_indices: list[int] = []
+    era_block_first_dur: Decimal | None = None
 
-    for prefix, dur, desc, seg_url, pdt_ms in items:
+    for idx, (prefix, dur, desc, seg_url, pdt_ms) in enumerate(items):
         dur_ms = dur_to_ms(dur)
         if cur_ms is None:
             cur_ms = pdt_ms if pdt_ms is not None else int(time.time() * 1000)
@@ -497,12 +513,16 @@ def splice_variant_with_era(
             era_url = build_era_segment_url(ch, quality, next_era_ms)
             chosen_url = era_url if era_url else seg_url
 
-            # İlk ERA segmentinde önceki normal segment < 10s ise: 10 - önceki süre
-            if not in_era_block and last_normal_dur is not None and Decimal("0") < last_normal_dur < SLOT_SECONDS:
-                era_dur = SLOT_SECONDS - last_normal_dur
-            else:
-                era_dur = SLOT_SECONDS
-            era_dur_ms = dur_to_ms(era_dur)
+            # Crea sonrası ilk segmentin süresi (kaynakta <10s ise onu, değilse SLOT_SECONDS)
+            first_after_crea_dur = SLOT_SECONDS
+            if idx + 1 < len(items):
+                next_dur = items[idx + 1][1]
+                if Decimal("0") < next_dur < SLOT_SECONDS:
+                    first_after_crea_dur = next_dur
+
+            if not in_era_block:
+                era_block_extinf_indices = []
+                era_block_first_dur = first_after_crea_dur
 
             last_era_ms = next_era_ms
             in_era_block = True
@@ -514,9 +534,10 @@ def splice_variant_with_era(
             pdt_line = f"#EXT-X-PROGRAM-DATE-TIME:{format_ms_pdt(cur_ms)}"
             if not out or out[-1] != pdt_line:
                 out.append(pdt_line)
-            out.append(format_extinf(era_dur, desc))
+            out.append(format_extinf(SLOT_SECONDS, desc))
+            era_block_extinf_indices.append(len(out) - 1)
             out.append(chosen_url)
-            cur_ms += era_dur_ms
+            cur_ms += SLOT_MS
             continue
 
         if is_era_url(ch, seg_url):
@@ -524,12 +545,9 @@ def splice_variant_with_era(
             if last_normal_ms is not None and raw_era_ms < last_normal_ms:
                 raw_era_ms = last_normal_ms
 
-            # İlk ERA segmentinde önceki normal segment < 10s ise: 10 - önceki süre
-            if not in_era_block and last_normal_dur is not None and Decimal("0") < last_normal_dur < SLOT_SECONDS:
-                era_dur = SLOT_SECONDS - last_normal_dur
-            else:
-                era_dur = dur
-            era_dur_ms = dur_to_ms(era_dur)
+            if not in_era_block:
+                era_block_extinf_indices = []
+                era_block_first_dur = dur if Decimal("0") < dur < SLOT_SECONDS else None
 
             last_era_ms = raw_era_ms
             in_era_block = True
@@ -541,24 +559,31 @@ def splice_variant_with_era(
             pdt_line = f"#EXT-X-PROGRAM-DATE-TIME:{format_ms_pdt(cur_ms)}"
             if not out or out[-1] != pdt_line:
                 out.append(pdt_line)
-            out.append(format_extinf(era_dur, desc))
+            out.append(format_extinf(dur, desc))
+            era_block_extinf_indices.append(len(out) - 1)
             out.append(seg_url)
-            cur_ms += era_dur_ms
+            cur_ms += dur_ms
             continue
 
-        # Normal yayına dönüş: ERA bloğu çıkışında koşulsuz discontinuity ve re-sync
+        # Normal yayına dönüş: ERA bloğunun son segmentini 10 - ilk_era_süresi yap
         normal_epoch_ms = extract_epoch_ms(seg_url, fallback_ms=cur_ms)
         if in_era_block and last_era_ms is not None:
+            _finalize_era_block_last_duration(
+                out=out,
+                era_extinf_indices=era_block_extinf_indices,
+                first_era_dur=era_block_first_dur,
+            )
             if abs(normal_epoch_ms - last_era_ms) >= SLOT_MS or not out or not DISCONT_RE.match(out[-1]):
                 out.append("#EXT-X-DISCONTINUITY")
             cur_ms = pdt_ms if pdt_ms is not None else (last_era_ms + SLOT_MS)
             in_era_block = False
             last_era_ms = None
+            era_block_extinf_indices = []
+            era_block_first_dur = None
         elif pdt_ms is not None:
             cur_ms = pdt_ms
 
         last_normal_ms = normal_epoch_ms
-        last_normal_dur = dur
 
         for tag in prefix:
             if not DISCONT_RE.match(tag) or tag not in out[-1:]:
@@ -570,6 +595,14 @@ def splice_variant_with_era(
         out.append(format_extinf(dur, desc))
         out.append(seg_url)
         cur_ms += dur_ms
+
+    # Playlist sonu hâlâ ERA bloğundaysa son ERA segmentini de tamamlayıcı süreye ayarla
+    if in_era_block:
+        _finalize_era_block_last_duration(
+            out=out,
+            era_extinf_indices=era_block_extinf_indices,
+            first_era_dur=era_block_first_dur,
+        )
 
     out = collapse_adjacent_discontinuities(dedupe_consecutive_pdt(out))
 
