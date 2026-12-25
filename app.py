@@ -109,7 +109,7 @@ TARGET_DUR_RE = re.compile(r"^#EXT-X-TARGETDURATION:(\d+)")
 DISCONT_RE = re.compile(r"^#EXT-X-DISCONTINUITY$")
 PDT_LINE_RE = re.compile(r"^#EXT-X-PROGRAM-DATE-TIME:(.+)$")
 SCHEME_RE = re.compile(r"^https?://", re.IGNORECASE)
-URL_EPOCH_RE = re.compile(r"-(\d{10,})(?:_era)?\.ts(?:\?|$)", re.IGNORECASE)
+URL_EPOCH_RE = re.compile(r"[-_](\d{10,})(?:_era)?\.ts(?:\?|$)", re.IGNORECASE)
 
 SESSION = requests.Session()
 SESSION.headers.update(HEADERS)
@@ -162,7 +162,8 @@ def build_era_segment_url(channel: str, quality: str, seg_unix_by_ms: int) -> st
         return None
     name = get_era_name(channel)
     q = quality if quality in QUALITY_MAP else "720p"
-    return f"{base}{name}/{name}-{q}-{seg_unix_by_ms}_era.ts"
+    # Türknet ERCdn formatı: {name}_{quality}-{epoch_ms}_era.ts
+    return f"{base}{name}/{name}_{q}-{seg_unix_by_ms}_era.ts"
 
 
 def is_crea_url(url: str) -> bool:
@@ -423,7 +424,7 @@ def register_seq_urls(channel: str, quality: str, urls: list[str]) -> None:
             SEQ_URL_MAP.popitem(last=False)
 
 
-def _apply_complement_to_idx(out: list[str], target_idx: int | None, ref_dur: Decimal | None) -> None:
+def _set_extinf_complement(out: list[str], target_idx: int | None, ref_dur: Decimal | None) -> None:
     if target_idx is None or ref_dur is None:
         return
     if Decimal("0") < ref_dur < SLOT_SECONDS and 0 <= target_idx < len(out):
@@ -449,7 +450,7 @@ def _recompute_pdt_from_extinf(lines: list[str], start_ms: int) -> list[str]:
                 out[pending_pdt_idx] = f"#EXT-X-PROGRAM-DATE-TIME:{format_ms_pdt(cur)}"
                 pending_pdt_idx = None
             else:
-                out.insert(len(out), f"#EXT-X-PROGRAM-DATE-TIME:{format_ms_pdt(cur)}")
+                out.append(f"#EXT-X-PROGRAM-DATE-TIME:{format_ms_pdt(cur)}")
             out.append(ln)
             cur += dur_to_ms(to_decimal_dur(m.group(1)))
             continue
@@ -510,17 +511,10 @@ def splice_variant_with_era(
     last_normal_dur: Decimal | None = None
     last_era_ms: int | None = None
     in_era_block = False
-
-    # Ayrı mantıklar:
-    # 1) Giriş (pre-crea): ERA bloğunun son ERA segmentini (10 - entry_dur) yapar
-    entry_ref_dur: Decimal | None = None
     era_extinf_indices: list[int] = []
+    entry_short_dur: Decimal | None = None
 
-    # 2) Çıkış (post-crea): ERA sonrası ilk normal segment < 10s ise tamamlayıcı süreyi tutar
-    pending_exit_complement_dur: Decimal | None = None
-    last_normal_extinf_idx: int | None = None
-
-    for idx, (prefix, dur, desc, seg_url, pdt_ms) in enumerate(items):
+    for prefix, dur, desc, seg_url, pdt_ms in items:
         dur_ms = dur_to_ms(dur)
         if pdt_ms is not None and not in_era_block:
             cur_ms = pdt_ms
@@ -543,22 +537,14 @@ def splice_variant_with_era(
 
             if not in_era_block:
                 era_extinf_indices = []
-                # Giriş referansı: hemen önceki normal segment < 10s ise o, değilse creadan sonraki ilk <10s segment
-                if last_normal_dur is not None and Decimal("0") < last_normal_dur < SLOT_SECONDS:
-                    entry_ref_dur = last_normal_dur
-                else:
-                    entry_ref_dur = None
-                    for nxt in items[idx + 1 :]:
-                        if not is_crea_url(nxt[3]) and not is_era_url(ch, nxt[3]):
-                            if Decimal("0") < nxt[1] < SLOT_SECONDS:
-                                entry_ref_dur = nxt[1]
-                            break
-
-            # Önceki çıkıştan kalan tamamlayıcı süre varsa bloğun ilk ERA segmentine uygula
-            effective_dur = SLOT_SECONDS
-            if not in_era_block and pending_exit_complement_dur is not None:
-                effective_dur = pending_exit_complement_dur
-                pending_exit_complement_dur = None
+                entry_short_dur = (
+                    last_normal_dur
+                    if last_normal_dur is not None and Decimal("0") < last_normal_dur < SLOT_SECONDS
+                    else None
+                )
+                effective_dur = (SLOT_SECONDS - entry_short_dur) if entry_short_dur is not None else SLOT_SECONDS
+            else:
+                effective_dur = SLOT_SECONDS
 
             last_era_ms = next_era_ms
             in_era_block = True
@@ -581,15 +567,14 @@ def splice_variant_with_era(
 
             if not in_era_block:
                 era_extinf_indices = []
-                if last_normal_dur is not None and Decimal("0") < last_normal_dur < SLOT_SECONDS:
-                    entry_ref_dur = last_normal_dur
-                else:
-                    entry_ref_dur = dur if Decimal("0") < dur < SLOT_SECONDS else None
-
-            effective_dur = dur
-            if not in_era_block and pending_exit_complement_dur is not None:
-                effective_dur = pending_exit_complement_dur
-                pending_exit_complement_dur = None
+                entry_short_dur = (
+                    last_normal_dur
+                    if last_normal_dur is not None and Decimal("0") < last_normal_dur < SLOT_SECONDS
+                    else None
+                )
+                effective_dur = (SLOT_SECONDS - entry_short_dur) if entry_short_dur is not None else dur
+            else:
+                effective_dur = dur
 
             last_era_ms = raw_era_ms
             in_era_block = True
@@ -605,23 +590,18 @@ def splice_variant_with_era(
             cur_ms += dur_to_ms(effective_dur)
             continue
 
-        # Normal yayına dönüş
+        # Normal yayına dönüş: çıkışta segment < 10s ise ERA bloğunun son segmentini (10 - dur) yap
         normal_epoch_ms = extract_epoch_ms(seg_url, fallback_ms=cur_ms)
         if in_era_block and last_era_ms is not None:
-            # 1) Giriş mantığı: ERA bloğunun son ERA segmentini (10 - entry_ref_dur) yap
-            if era_extinf_indices:
-                _apply_complement_to_idx(out, era_extinf_indices[-1], entry_ref_dur)
+            if len(era_extinf_indices) >= 2 and Decimal("0") < dur < SLOT_SECONDS:
+                _set_extinf_complement(out, era_extinf_indices[-1], dur)
             if abs(normal_epoch_ms - last_era_ms) >= SLOT_MS or not out or not DISCONT_RE.match(out[-1]):
                 out.append("#EXT-X-DISCONTINUITY")
             cur_ms = pdt_ms if pdt_ms is not None else (last_era_ms + SLOT_MS)
             in_era_block = False
             last_era_ms = None
             era_extinf_indices = []
-            entry_ref_dur = None
-
-            # 2) Çıkış mantığı: çıkışta gelen ilk normal segment < 10s ise tamamlayıcısını kaydet
-            if Decimal("0") < dur < SLOT_SECONDS:
-                pending_exit_complement_dur = SLOT_SECONDS - dur
+            entry_short_dur = None
 
         last_normal_ms = normal_epoch_ms
         last_normal_dur = dur
@@ -632,18 +612,8 @@ def splice_variant_with_era(
 
         out.append(f"#EXT-X-PROGRAM-DATE-TIME:{format_ms_pdt(cur_ms)}")
         out.append(format_extinf(dur, desc))
-        last_normal_extinf_idx = len(out) - 1
         out.append(seg_url)
         cur_ms += dur_ms
-
-        # Normal blok içinde çıkış tamamlayıcısı hâlâ bekliyorsa bir sonraki normal segmente uygula
-        if pending_exit_complement_dur is not None and last_normal_extinf_idx is not None:
-            _, prev_desc = parse_extinf(out[last_normal_extinf_idx])
-            out[last_normal_extinf_idx] = format_extinf(pending_exit_complement_dur, prev_desc)
-            pending_exit_complement_dur = None
-
-    if in_era_block and era_extinf_indices:
-        _apply_complement_to_idx(out, era_extinf_indices[-1], entry_ref_dur)
 
     out = collapse_adjacent_discontinuities(dedupe_consecutive_pdt(out))
     out = _recompute_pdt_from_extinf(out, first_pdt_ms)
