@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
+import logging
 import math
 import re
 import threading
@@ -10,6 +11,11 @@ import time
 from urllib.parse import quote, urljoin
 from flask import Flask, Response, abort, jsonify, redirect, request
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+logger = logging.getLogger("era_splice_proxy")
 
 app = Flask(__name__)
 
@@ -87,7 +93,7 @@ STALE_MAX_SEC = 300.0
 NEG_COOLDOWN_SEC = 5.0
 SLOT_SECONDS = Decimal("10")
 SLOT_MS = 10_000
-MAX_SEQ_MAP = 2048
+MAX_SEQ_MAP = 4096
 HTTP_TIMEOUT = (2.0, 5.0)
 EPOCH_ZERO = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
@@ -111,8 +117,23 @@ PDT_LINE_RE = re.compile(r"^#EXT-X-PROGRAM-DATE-TIME:(.+)$")
 SCHEME_RE = re.compile(r"^https?://", re.IGNORECASE)
 URL_EPOCH_RE = re.compile(r"[-_](\d{10,})(?:_era)?\.ts(?:\?|$)", re.IGNORECASE)
 
-SESSION = requests.Session()
-SESSION.headers.update(HEADERS)
+
+def _build_session() -> requests.Session:
+    sess = requests.Session()
+    sess.headers.update(HEADERS)
+    retry = Retry(
+        total=2,
+        backoff_factor=0.2,
+        status_forcelist=(429, 500, 502, 503, 504),
+        allowed_methods=("GET", "HEAD"),
+    )
+    adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32, max_retries=retry)
+    sess.mount("https://", adapter)
+    sess.mount("http://", adapter)
+    return sess
+
+
+SESSION = _build_session()
 
 STATE_LOCK = threading.Lock()
 IN_FLIGHT: set[str] = set()
@@ -515,7 +536,8 @@ def splice_variant_with_era(
     pre_crea_ts_ms: int | None = None
     in_era_block = False
     era_extinf_indices: list[int] = []
-    entry_short_dur: Decimal | None = None
+    era_url_indices: list[int] = []
+    era_block_epochs: list[int] = []
 
     for prefix, dur, desc, seg_url, pdt_ms in items:
         dur_ms = dur_to_ms(dur)
@@ -525,6 +547,8 @@ def splice_variant_with_era(
 
             if not in_era_block:
                 era_extinf_indices = []
+                era_url_indices = []
+                era_block_epochs = []
                 entry_short_dur = (
                     last_normal_dur
                     if last_normal_dur is not None and Decimal("0") < last_normal_dur < SLOT_SECONDS
@@ -555,6 +579,8 @@ def splice_variant_with_era(
             out.append(format_extinf(effective_dur, desc))
             era_extinf_indices.append(len(out) - 1)
             out.append(chosen_url)
+            era_url_indices.append(len(out) - 1)
+            era_block_epochs.append(next_era_ms)
             cur_ms += dur_to_ms(effective_dur)
             continue
 
@@ -562,6 +588,8 @@ def splice_variant_with_era(
             raw_era_ms = extract_epoch_ms(seg_url, fallback_ms=cur_ms)
             if not in_era_block:
                 era_extinf_indices = []
+                era_url_indices = []
+                era_block_epochs = []
                 entry_short_dur = (
                     last_normal_dur
                     if last_normal_dur is not None and Decimal("0") < last_normal_dur < SLOT_SECONDS
@@ -590,14 +618,33 @@ def splice_variant_with_era(
             out.append(format_extinf(effective_dur, desc))
             era_extinf_indices.append(len(out) - 1)
             out.append(chosen_url)
+            era_url_indices.append(len(out) - 1)
+            era_block_epochs.append(next_era_ms)
             cur_ms += dur_to_ms(effective_dur)
             continue
 
-        # Herhangi bir kaynak CDN'den gelen normal segment: #EXTINF süresini asla bozma
+        # Normal yayına dönüş: süreye dokunma, son ERA tamamlayıcısını ve epoch çakışmasını çöz
         normal_epoch_ms = extract_epoch_ms(seg_url, fallback_ms=cur_ms)
         if in_era_block and last_era_ms is not None:
             if len(era_extinf_indices) >= 2 and Decimal("0") < dur < SLOT_SECONDS:
                 _set_extinf_complement(out, era_extinf_indices[-1], dur)
+
+            if last_era_ms == normal_epoch_ms and era_url_indices:
+                fixed_era_ms = max(0, last_era_ms - SLOT_MS)
+                if len(era_block_epochs) < 2 or fixed_era_ms != era_block_epochs[-2]:
+                    fixed_url = build_era_segment_url(ch, quality, fixed_era_ms)
+                    if fixed_url:
+                        out[era_url_indices[-1]] = fixed_url
+                        last_era_ms = fixed_era_ms
+                        logger.warning(
+                            "Epoch çakışması giderildi (%s %s): %s -> %s (normal=%s)",
+                            ch,
+                            quality,
+                            normal_epoch_ms,
+                            fixed_era_ms,
+                            normal_epoch_ms,
+                        )
+
             if (
                 normal_epoch_ms <= last_era_ms
                 or abs(normal_epoch_ms - last_era_ms) >= SLOT_MS
@@ -605,11 +652,13 @@ def splice_variant_with_era(
                 or not DISCONT_RE.match(out[-1])
             ):
                 out.append("#EXT-X-DISCONTINUITY")
+
             in_era_block = False
             last_era_ms = None
             pre_crea_ts_ms = None
             era_extinf_indices = []
-            entry_short_dur = None
+            era_url_indices = []
+            era_block_epochs = []
 
         last_normal_ms = normal_epoch_ms
         last_normal_dur = dur
