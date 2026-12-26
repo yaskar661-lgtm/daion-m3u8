@@ -447,12 +447,18 @@ def register_seq_urls(channel: str, quality: str, urls: list[str]) -> None:
             SEQ_URL_MAP.popitem(last=False)
 
 
+def _set_extinf_value(out: list[str], target_idx: int | None, dur: Decimal) -> None:
+    if target_idx is None or not (0 <= target_idx < len(out)):
+        return
+    _, desc = parse_extinf(out[target_idx])
+    out[target_idx] = format_extinf(dur, desc)
+
+
 def _set_extinf_complement(out: list[str], target_idx: int | None, ref_dur: Decimal | None) -> None:
     if target_idx is None or ref_dur is None:
         return
-    if Decimal("0") < ref_dur < SLOT_SECONDS and 0 <= target_idx < len(out):
-        _, desc = parse_extinf(out[target_idx])
-        out[target_idx] = format_extinf(SLOT_SECONDS - ref_dur, desc)
+    if Decimal("0") < ref_dur < SLOT_SECONDS:
+        _set_extinf_value(out, target_idx, SLOT_SECONDS - ref_dur)
 
 
 def _recompute_pdt_from_extinf(lines: list[str], start_ms: int) -> list[str]:
@@ -639,11 +645,25 @@ def splice_variant_with_era(
             cur_ms += dur_to_ms(effective_dur)
             continue
 
-        # Normal yayına dönüş: çakışmasız geçiş + 1 slot tolerans
+        # Normal yayına dönüş: son ERA URL'sini SLOT_MS ileri taşı, öncekini 10s yap, son ERA'ya 10 - dur ekle
         normal_epoch_ms = extract_epoch_ms(seg_url, fallback_ms=cur_ms)
         if in_era_block and last_era_ms is not None:
             gap_ms = normal_epoch_ms - last_era_ms
             has_collision = gap_ms == 0
+
+            if len(era_url_indices) >= 2 and Decimal("0") < dur < SLOT_SECONDS:
+                shifted_era_ms = last_era_ms + SLOT_MS
+                prev_epoch = era_block_epochs[-2] if len(era_block_epochs) >= 2 else None
+                if shifted_era_ms != normal_epoch_ms and shifted_era_ms != prev_epoch:
+                    shifted_url = build_era_segment_url(ch, quality, shifted_era_ms)
+                    if shifted_url:
+                        out[era_url_indices[-1]] = shifted_url
+                        era_block_epochs[-1] = shifted_era_ms
+                        last_era_ms = shifted_era_ms
+                        gap_ms = normal_epoch_ms - last_era_ms
+                        has_collision = gap_ms == 0
+                        _set_extinf_value(out, era_extinf_indices[-2], SLOT_SECONDS)
+                        _set_extinf_complement(out, era_extinf_indices[-1], dur)
 
             if has_collision and era_url_indices:
                 fixed_era_ms = max(0, last_era_ms - SLOT_MS)
@@ -671,6 +691,7 @@ def splice_variant_with_era(
                 and len(era_extinf_indices) >= 2
                 and Decimal("0") < dur < SLOT_SECONDS
             ):
+                _set_extinf_value(out, era_extinf_indices[-2], SLOT_SECONDS)
                 _set_extinf_complement(out, era_extinf_indices[-1], dur)
 
             if has_collision or normal_epoch_ms <= last_era_ms or gap_ms > SLOT_MS:
