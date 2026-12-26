@@ -170,10 +170,13 @@ def is_crea_url(url: str) -> bool:
 
 
 def is_era_url(channel: str, url: str) -> bool:
+    lowered = url.lower()
+    if "_era.ts" in lowered:
+        return True
     base = get_era_base(channel)
     if not base:
         return False
-    return url.lower().startswith(base.lower())
+    return lowered.startswith(base.lower())
 
 
 def extract_epoch_ms(seg_url: str, fallback_ms: int) -> int:
@@ -590,7 +593,7 @@ def splice_variant_with_era(
             cur_ms += dur_to_ms(effective_dur)
             continue
 
-        # Normal yayına dönüş: normal segmentlerin #EXTINF süresini bozma
+        # Herhangi bir kaynak CDN'den gelen normal segment: #EXTINF süresini asla bozma
         normal_epoch_ms = extract_epoch_ms(seg_url, fallback_ms=cur_ms)
         if in_era_block and last_era_ms is not None:
             if len(era_extinf_indices) >= 2 and Decimal("0") < dur < SLOT_SECONDS:
