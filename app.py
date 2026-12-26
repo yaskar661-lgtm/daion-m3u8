@@ -96,6 +96,7 @@ SLOT_SECONDS = Decimal("10")
 SLOT_MS = 10_000
 MAX_SEQ_MAP = 4096
 MAX_JUMP_FILL_SLOTS = 16
+SHIFT_LAST_ERA_ON_COLLISION = True
 SKIP_BACKWARD_EXIT_SEGMENTS = True
 SKIP_COLLIDING_EXIT_SEGMENTS = True
 HTTP_TIMEOUT = (2.0, 5.0)
@@ -500,6 +501,37 @@ def _recompute_pdt_from_extinf(lines: list[str], start_ms: int) -> list[str]:
     return out
 
 
+def _verify_exit_pdt_alignment(channel: str, quality: str, lines: list[str]) -> None:
+    prev_pdt_ms: int | None = None
+    prev_dur_ms: int | None = None
+    prev_was_era = False
+    for i, ln in enumerate(lines):
+        m_pdt = PDT_LINE_RE.match(ln)
+        if m_pdt:
+            pdt_ms = parse_pdt_ms(m_pdt.group(1))
+            m_ext = EXTINF_RE.match(lines[i + 1]) if i + 1 < len(lines) else None
+            url = lines[i + 2] if i + 2 < len(lines) else ""
+            if pdt_ms is not None and m_ext is not None:
+                dur = clamp_slot_duration(to_decimal_dur(m_ext.group(1)))
+                dur_ms = dur_to_ms(dur)
+                if prev_was_era and prev_pdt_ms is not None and prev_dur_ms is not None:
+                    expected_ms = prev_pdt_ms + prev_dur_ms
+                    drift_ms = abs(pdt_ms - expected_ms)
+                    if drift_ms > 1:
+                        logger.warning(
+                            "Çıkış PDT sapması (%s %s): beklenen=%s gelen=%s fark=%sms url=%s",
+                            channel,
+                            quality,
+                            format_ms_pdt(expected_ms),
+                            format_ms_pdt(pdt_ms),
+                            drift_ms,
+                            url,
+                        )
+                prev_pdt_ms = pdt_ms
+                prev_dur_ms = dur_ms
+                prev_was_era = is_era_url(channel, url)
+
+
 def _append_era_segment(
     out: list[str],
     channel: str,
@@ -666,29 +698,32 @@ def splice_variant_with_era(
                 expected_ms = (last_era_ms or raw_era_ms) + SLOT_MS
                 if raw_era_ms > expected_ms:
                     jump_slots = (raw_era_ms - last_era_ms) // SLOT_MS if last_era_ms is not None else 0
-                    if 1 < jump_slots <= MAX_JUMP_FILL_SLOTS and last_era_ms is not None:
+                    if 1 <= jump_slots <= MAX_JUMP_FILL_SLOTS and last_era_ms is not None:
                         cur_fill = last_era_ms + SLOT_MS
                         while cur_fill < raw_era_ms:
                             fill_epochs.append(cur_fill)
                             cur_fill += SLOT_MS
                         next_era_ms = raw_era_ms
                         logger.warning(
-                            "ERA atlama dolduruldu (%s %s): %s -> %s (+%s slot)",
-                            ch,
-                            quality,
-                            last_era_ms,
-                            raw_era_ms,
-                            len(fill_epochs),
-                        )
-                    else:
-                        next_era_ms = expected_ms
-                        logger.warning(
-                            "ERA slot atlaması kilitlendi (%s %s): %s -> %s (beklenen=%s)",
+                            "ERA atlama dolduruldu (%s %s): last_era=%s raw_era=%s expected=%s jump_slots=%s fill_epochs=%s",
                             ch,
                             quality,
                             last_era_ms,
                             raw_era_ms,
                             expected_ms,
+                            jump_slots,
+                            fill_epochs,
+                        )
+                    else:
+                        next_era_ms = expected_ms
+                        logger.warning(
+                            "ERA slot atlaması kilitlendi (%s %s): last_era=%s raw_era=%s expected=%s jump_slots=%s",
+                            ch,
+                            quality,
+                            last_era_ms,
+                            raw_era_ms,
+                            expected_ms,
+                            jump_slots,
                         )
                 else:
                     next_era_ms = max(raw_era_ms, expected_ms)
@@ -738,7 +773,7 @@ def splice_variant_with_era(
             last_was_normal = False
             continue
 
-        # Normal yayına dönüş (0 - 10 sn destekli + aynı-epoch ve geriye düşen çıkış koruması)
+        # Normal yayına dönüş (0 - 10 sn destekli + önce ERA geri çekme, gerekirse çakışan çıkışı atlama)
         normal_epoch_ms = extract_epoch_ms(seg_url, fallback_ms=cur_ms)
         if in_era_block and last_era_ms is not None:
             prev_epoch = era_block_epochs[-2] if len(era_block_epochs) >= 2 else None
@@ -776,23 +811,23 @@ def splice_variant_with_era(
             out_of_order = normal_epoch_ms < last_era_ms
             has_collision = gap_ms == 0
 
-            if has_collision and era_url_indices:
-                fallback_ms = max(0, last_era_ms - SLOT_MS)
-                if prev_epoch is None or fallback_ms != prev_epoch:
-                    fallback_url = build_era_segment_url(ch, quality, fallback_ms)
-                    if fallback_url:
-                        out[era_url_indices[-1]] = fallback_url
-                        era_block_epochs[-1] = fallback_ms
-                        last_era_ms = fallback_ms
+            if has_collision and SHIFT_LAST_ERA_ON_COLLISION and era_url_indices:
+                shifted_ms = max(0, last_era_ms - SLOT_MS)
+                if prev_epoch is None or shifted_ms != prev_epoch:
+                    shifted_url = build_era_segment_url(ch, quality, shifted_ms)
+                    if shifted_url:
+                        out[era_url_indices[-1]] = shifted_url
+                        era_block_epochs[-1] = shifted_ms
+                        last_era_ms = shifted_ms
                         gap_ms = normal_epoch_ms - last_era_ms
                         out_of_order = normal_epoch_ms < last_era_ms
                         has_collision = gap_ms == 0
                         logger.warning(
-                            "Epoch çakışması giderildi (%s %s): %s -> %s (normal=%s)",
+                            "Çıkışta son ERA geri çekildi (%s %s): %s -> %s (normal=%s)",
                             ch,
                             quality,
                             normal_epoch_ms,
-                            fallback_ms,
+                            shifted_ms,
                             normal_epoch_ms,
                         )
 
@@ -850,6 +885,7 @@ def splice_variant_with_era(
 
     out = collapse_adjacent_discontinuities(dedupe_consecutive_pdt(out))
     out = _recompute_pdt_from_extinf(out, first_pdt_ms)
+    _verify_exit_pdt_alignment(ch, quality, out)
 
     max_dur = 10
     for ln in out:
