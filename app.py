@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 import logging
 import math
+import os
 import re
 import threading
 import time
@@ -102,6 +103,8 @@ SHIFT_LAST_ERA_ON_COLLISION = False
 OVERWRITE_ERA_URL_ON_EXIT = False
 SKIP_BACKWARD_EXIT_SEGMENTS = True
 SKIP_COLLIDING_EXIT_SEGMENTS = True
+USE_TIMESTAMP_ROUTE_FOR_ERA = True
+TIMESTAMP_FETCH_TTL_SEC = 1.0
 HTTP_TIMEOUT = (2.0, 5.0)
 EPOCH_ZERO = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
@@ -152,6 +155,80 @@ VARIANT_CACHE: dict[tuple[str, str], tuple[float, float, str]] = {}
 VARIANT_LAST_GOOD_URL: dict[tuple[str, str], str] = {}
 SEQ_URL_MAP: OrderedDict[tuple[str, str, int], str] = OrderedDict()
 
+# --- Thread tabanlı 10s slot unix ms timestamp durumu ---
+LATEST_TIMESTAMP_MS: int = (int(time.time() * 1000) // SLOT_MS) * SLOT_MS
+LAST_TS_REFRESH_MONO: float = 0.0
+TS_THREAD_STARTED = False
+TS_ROUTE_CACHE: tuple[float, int] | None = None
+
+
+def align_unix_ms_to_slot(now_ms: int | None = None) -> int:
+    """Saniyenin birler basamağı 0 olacak şekilde (10s slot) unix ms döndürür."""
+    base_ms = int(time.time() * 1000) if now_ms is None else now_ms
+    return (base_ms // SLOT_MS) * SLOT_MS
+
+
+def get_latest_timestamp_ms() -> int:
+    with STATE_LOCK:
+        return LATEST_TIMESTAMP_MS
+
+
+def _timestamp_updater_loop(poll_interval_sec: float = 0.5) -> None:
+    global LATEST_TIMESTAMP_MS, LAST_TS_REFRESH_MONO
+    while True:
+        aligned_ms = align_unix_ms_to_slot()
+        mono_now = time.monotonic()
+        with STATE_LOCK:
+            if aligned_ms != LATEST_TIMESTAMP_MS:
+                LATEST_TIMESTAMP_MS = aligned_ms
+            LAST_TS_REFRESH_MONO = mono_now
+        # Bir sonraki 10s sınırına kadar en fazla poll_interval_sec uyu
+        rem_ms = SLOT_MS - (int(time.time() * 1000) % SLOT_MS)
+        sleep_sec = min(poll_interval_sec, max(0.05, rem_ms / 1000.0))
+        time.sleep(sleep_sec)
+
+
+def ensure_timestamp_thread() -> None:
+    global TS_THREAD_STARTED
+    with STATE_LOCK:
+        if TS_THREAD_STARTED:
+            return
+        t = threading.Thread(target=_timestamp_updater_loop, daemon=True, name="ts-slot-updater")
+        t.start()
+        TS_THREAD_STARTED = True
+
+
+def fetch_timestamp_from_route(host_netloc: str | None = None) -> int:
+    """http://{flask_host}/timestamp.txt içeriğini çeker; hata/timeout olursa bellek içi değeri döner."""
+    global TS_ROUTE_CACHE
+    ensure_timestamp_thread()
+    fallback_ms = get_latest_timestamp_ms()
+
+    if not USE_TIMESTAMP_ROUTE_FOR_ERA:
+        return fallback_ms
+
+    now_mono = time.monotonic()
+    with STATE_LOCK:
+        if TS_ROUTE_CACHE is not None and (now_mono - TS_ROUTE_CACHE[0]) <= TIMESTAMP_FETCH_TTL_SEC:
+            return TS_ROUTE_CACHE[1]
+
+    port = os.environ.get("PORT", "5000")
+    host = (host_netloc or f"127.0.0.1:{port}").strip()
+    url = f"http://{host}/timestamp.txt"
+    try:
+        resp = requests.get(url, timeout=(0.15, 0.35))
+        resp.raise_for_status()
+        parsed = int(resp.text.strip())
+        if parsed > 0:
+            aligned = align_unix_ms_to_slot(parsed)
+            with STATE_LOCK:
+                TS_ROUTE_CACHE = (time.monotonic(), aligned)
+            return aligned
+    except Exception:
+        return fallback_ms
+
+    return fallback_ms
+
 
 @app.after_request
 def add_cors_headers(response: Response) -> Response:
@@ -186,13 +263,20 @@ def get_era_slot_shift(channel: str) -> int:
         return 0
 
 
-def build_era_segment_url(channel: str, quality: str, seg_unix_by_ms: int) -> str | None:
+def build_era_segment_url(
+    channel: str,
+    quality: str,
+    seg_unix_by_ms: int | None = None,
+    host_netloc: str | None = None,
+) -> str | None:
     base = get_era_base(channel)
     if not base:
         return None
     name = get_era_name(channel)
     q = quality if quality in QUALITY_MAP else "720p"
-    return f"{base}{name}/{name}_{q}-{seg_unix_by_ms}_era.ts"
+    route_ms = fetch_timestamp_from_route(host_netloc)
+    chosen_ms = seg_unix_by_ms if (seg_unix_by_ms is not None and seg_unix_by_ms > 0) else route_ms
+    return f"{base}{name}/{name}_{q}-{chosen_ms}_era.ts"
 
 
 def is_crea_url(url: str) -> bool:
@@ -231,7 +315,6 @@ def resolve_first_era_duration(
     prev_era_epoch_ms: int | None,
     next_normal_dur: Decimal | None,
 ) -> tuple[Decimal, bool]:
-    """İlk ERA segmentinin süresini ve öncesi için DISCONTINUITY ihtiyacını doğrular."""
     epoch_ms = extract_epoch_ms(era_url, fallback_ms=-1)
     needs_disc = False
 
@@ -496,21 +579,6 @@ def register_seq_urls(channel: str, quality: str, urls: list[str]) -> None:
             SEQ_URL_MAP.popitem(last=False)
 
 
-def _set_extinf_value(out: list[str], target_idx: int | None, dur: Decimal) -> None:
-    if target_idx is None or not (0 <= target_idx < len(out)):
-        return
-    _, desc = parse_extinf(out[target_idx])
-    out[target_idx] = format_extinf(clamp_slot_duration(dur), desc)
-
-
-def _set_extinf_complement(out: list[str], target_idx: int | None, ref_dur: Decimal | None) -> None:
-    if target_idx is None or ref_dur is None:
-        return
-    clamped = clamp_slot_duration(ref_dur)
-    if MIN_SECONDS < clamped < SLOT_SECONDS:
-        _set_extinf_value(out, target_idx, SLOT_SECONDS - clamped)
-
-
 def _shift_pdt_lines_from(out: list[str], start_idx: int, delta_ms: int) -> None:
     for i in range(max(0, start_idx), len(out)):
         m = PDT_LINE_RE.match(out[i])
@@ -518,29 +586,6 @@ def _shift_pdt_lines_from(out: list[str], start_idx: int, delta_ms: int) -> None
             cur_pdt = parse_pdt_ms(m.group(1))
             if cur_pdt is not None:
                 out[i] = f"#EXT-X-PROGRAM-DATE-TIME:{format_ms_pdt(cur_pdt + delta_ms)}"
-
-
-def _insert_before_era_end(
-    out: list[str],
-    era_url_indices: list[int],
-    era_extinf_indices: list[int],
-    era_pdt_indices: list[int],
-    tag: str,
-) -> None:
-    if not era_url_indices:
-        return
-    insert_at = era_url_indices[-1] + 1
-    if insert_at <= len(out) and (insert_at == 0 or out[insert_at - 1] != tag):
-        out.insert(insert_at, tag)
-        for i, v in enumerate(era_url_indices):
-            if v >= insert_at:
-                era_url_indices[i] = v + 1
-        for i, v in enumerate(era_extinf_indices):
-            if v >= insert_at:
-                era_extinf_indices[i] = v + 1
-        for i, v in enumerate(era_pdt_indices):
-            if v >= insert_at:
-                era_pdt_indices[i] = v + 1
 
 
 def _recompute_pdt_from_extinf(
@@ -575,13 +620,6 @@ def _recompute_pdt_from_extinf(
         if m:
             if pending_pdt_idx is not None and pending_pdt_val is not None:
                 if last_emitted_ms is not None and pending_pdt_val < last_emitted_ms:
-                    logger.warning(
-                        "PDT geride kaldı, kelepçelendi (%s %s): %s -> %s",
-                        channel,
-                        quality,
-                        format_ms_pdt(pending_pdt_val),
-                        format_ms_pdt(last_emitted_ms),
-                    )
                     pending_pdt_val = last_emitted_ms
                 out[pending_pdt_idx] = f"#EXT-X-PROGRAM-DATE-TIME:{format_ms_pdt(pending_pdt_val)}"
                 cur = pending_pdt_val
@@ -644,8 +682,10 @@ def _append_era_segment(
     era_url_indices: list[int],
     era_pdt_indices: list[int],
     era_block_epochs: list[int],
+    emitted_era_epochs: set[int],
+    host_netloc: str | None = None,
 ) -> int:
-    era_url = build_era_segment_url(channel, quality, epoch_ms)
+    era_url = build_era_segment_url(channel, quality, epoch_ms, host_netloc=host_netloc)
     chosen_url = era_url if era_url else fallback_url
     out.append(f"#EXT-X-PROGRAM-DATE-TIME:{format_ms_pdt(cur_ms)}")
     era_pdt_indices.append(len(out) - 1)
@@ -654,6 +694,7 @@ def _append_era_segment(
     out.append(chosen_url)
     era_url_indices.append(len(out) - 1)
     era_block_epochs.append(epoch_ms)
+    emitted_era_epochs.add(epoch_ms)
     return cur_ms + dur_to_ms(clamp_slot_duration(dur))
 
 
@@ -665,7 +706,9 @@ def splice_variant_with_era(
     max_segments: int = MAX_SEGMENTS,
     use_302_routes: bool = False,
     skip_bad_exit: bool = True,
+    host_netloc: str | None = None,
 ) -> str:
+    ensure_timestamp_thread()
     ch = resolve_channel(channel)
     slot_shift = get_era_slot_shift(ch)
     src_lines = [ln.strip() for ln in source_m3u8.splitlines() if ln.strip()]
@@ -719,6 +762,7 @@ def splice_variant_with_era(
     era_url_indices: list[int] = []
     era_pdt_indices: list[int] = []
     era_block_epochs: list[int] = []
+    emitted_era_epochs: set[int] = set()
 
     for idx, (prefix, raw_dur, desc, seg_url, pdt_ms) in enumerate(items):
         dur = clamp_slot_duration(raw_dur)
@@ -729,144 +773,57 @@ def splice_variant_with_era(
                 next_normal_dur = clamp_slot_duration(nxt_dur)
                 break
 
-        if is_crea_url(seg_url):
+        if is_crea_url(seg_url) or is_era_url(ch, seg_url):
             pending_exit_disc = False
-            cleaned_prefix = [tag for tag in prefix if not DISCONT_RE.match(tag)]
-            entry_short_dur: Decimal | None = None
-
-            if not in_era_block:
-                era_extinf_indices = []
-                era_url_indices = []
-                era_pdt_indices = []
-                era_block_epochs = []
-                entry_short_dur = (
-                    last_normal_dur
-                    if last_normal_dur is not None and MIN_SECONDS < last_normal_dur < SLOT_SECONDS
-                    else None
-                )
-                effective_dur = (
-                    (SLOT_SECONDS - entry_short_dur) if entry_short_dur is not None else SLOT_SECONDS
-                )
-                base_ts_ms = last_normal_ms if last_normal_ms is not None else cur_ms
-                extra_slot = 1 if (last_normal_dur is not None and last_normal_dur == SLOT_SECONDS) else 0
-                next_era_ms = max(0, ((base_ts_ms // SLOT_MS) + slot_shift + extra_slot) * SLOT_MS)
-                if last_normal_ms is not None and next_era_ms == last_normal_ms:
-                    next_era_ms += SLOT_MS
-                pre_crea_ts_ms = next_era_ms
-            else:
-                effective_dur = SLOT_SECONDS
-                prev_era_ms = last_era_ms if last_era_ms is not None else (pre_crea_ts_ms or cur_ms)
-                next_era_ms = max(0, prev_era_ms + SLOT_MS)
-
-            if (
-                not in_era_block
-                and last_normal_dur is not None
-                and MIN_SECONDS < last_normal_dur < SLOT_SECONDS
-                and last_normal_end_ms is not None
-            ):
-                candidate_pdt_ms = pdt_ms if pdt_ms is not None else cur_ms
-                if _is_plus_one_sec_jump(candidate_pdt_ms, last_normal_end_ms):
-                    cur_ms = candidate_pdt_ms - ONE_SEC_MS
-                    logger.info(
-                        "CREA girişi +1s düzeltildi (%s %s): %s -> %s",
-                        ch,
-                        quality,
-                        format_ms_pdt(candidate_pdt_ms),
-                        format_ms_pdt(cur_ms),
-                    )
-
-            need_entry_disc = last_was_normal or (
-                not in_era_block
-                and last_normal_ms is not None
-                and next_era_ms == last_normal_ms
-            )
-
-            for tag in cleaned_prefix:
-                if tag not in out[-1:]:
-                    out.append(tag)
-            if need_entry_disc and (not out or not DISCONT_RE.match(out[-1])):
-                out.append("#EXT-X-DISCONTINUITY")
-
-            cur_ms = _append_era_segment(
-                out=out,
-                channel=ch,
-                quality=quality,
-                epoch_ms=next_era_ms,
-                dur=effective_dur,
-                desc=desc,
-                cur_ms=cur_ms,
-                fallback_url=seg_url,
-                era_extinf_indices=era_extinf_indices,
-                era_url_indices=era_url_indices,
-                era_pdt_indices=era_pdt_indices,
-                era_block_epochs=era_block_epochs,
-            )
-            last_era_ms = next_era_ms
-            in_era_block = True
-            last_was_normal = False
-            continue
-
-        if is_era_url(ch, seg_url):
-            pending_exit_disc = False
-            raw_era_ms = extract_epoch_ms(seg_url, fallback_ms=cur_ms)
+            is_crea = is_crea_url(seg_url)
+            route_ts_ms = fetch_timestamp_from_route(host_netloc)
+            raw_era_ms = extract_epoch_ms(seg_url, fallback_ms=route_ts_ms)
             fill_epochs: list[int] = []
             need_jump_disc = False
-            entry_short_dur = None
 
             if not in_era_block:
                 era_extinf_indices = []
                 era_url_indices = []
                 era_pdt_indices = []
                 era_block_epochs = []
-                entry_short_dur = (
-                    last_normal_dur
-                    if last_normal_dur is not None and MIN_SECONDS < last_normal_dur < SLOT_SECONDS
-                    else None
+
+                has_short_entry = (
+                    last_normal_dur is not None and MIN_SECONDS < last_normal_dur < SLOT_SECONDS
                 )
-                effective_dur = (
-                    (SLOT_SECONDS - entry_short_dur) if entry_short_dur is not None else dur
-                )
-                base_ts_ms = last_normal_ms if last_normal_ms is not None else raw_era_ms
-                extra_slot = 1 if (last_normal_dur is not None and last_normal_dur == SLOT_SECONDS) else 0
-                next_era_ms = max(0, ((base_ts_ms // SLOT_MS) + slot_shift + extra_slot) * SLOT_MS)
-                if last_normal_ms is not None and next_era_ms == last_normal_ms:
-                    next_era_ms += SLOT_MS
+                if has_short_entry and last_normal_ms is not None:
+                    anchor_ms = last_normal_ms
+                    cand = anchor_ms + SLOT_MS
+                    while cand < raw_era_ms and len(fill_epochs) < MAX_JUMP_FILL_SLOTS:
+                        if cand not in emitted_era_epochs:
+                            fill_epochs.append(cand)
+                        cand += SLOT_MS
+                    next_era_ms = raw_era_ms if is_era_url(ch, seg_url) else max(anchor_ms + SLOT_MS, raw_era_ms)
+                    if next_era_ms in emitted_era_epochs:
+                        next_era_ms = max(emitted_era_epochs) + SLOT_MS
+                    effective_dur = SLOT_SECONDS if is_crea else dur
+                else:
+                    effective_dur = SLOT_SECONDS if is_crea else dur
+                    base_ts_ms = last_normal_ms if last_normal_ms is not None else raw_era_ms
+                    extra_slot = 1 if (last_normal_dur is not None and last_normal_dur == SLOT_SECONDS) else 0
+                    next_era_ms = max(0, ((base_ts_ms // SLOT_MS) + slot_shift + extra_slot) * SLOT_MS)
+                    if last_normal_ms is not None and next_era_ms == last_normal_ms:
+                        next_era_ms += SLOT_MS
                 pre_crea_ts_ms = next_era_ms
             else:
-                effective_dur = dur
+                effective_dur = SLOT_SECONDS if is_crea else dur
                 expected_ms = (last_era_ms or raw_era_ms) + SLOT_MS
                 if raw_era_ms > expected_ms:
                     jump_slots = (raw_era_ms - last_era_ms) // SLOT_MS if last_era_ms is not None else 0
                     if 1 <= jump_slots <= MAX_JUMP_FILL_SLOTS and last_era_ms is not None:
                         cur_fill = last_era_ms + SLOT_MS
                         while cur_fill < raw_era_ms:
-                            fill_epochs.append(cur_fill)
+                            if cur_fill not in emitted_era_epochs:
+                                fill_epochs.append(cur_fill)
                             cur_fill += SLOT_MS
                         next_era_ms = raw_era_ms
-                        logger.warning(
-                            "ERA atlama dolduruldu (%s %s): last_era=%s raw_era=%s expected=%s jump_slots=%s fill_epochs=%s",
-                            ch,
-                            quality,
-                            last_era_ms,
-                            raw_era_ms,
-                            expected_ms,
-                            jump_slots,
-                            fill_epochs,
-                        )
                     else:
                         next_era_ms = expected_ms
                         need_jump_disc = True
-                        logger.warning(
-                            "ERA büyük sıçrama/kilit (%s %s): last_era=%s raw_era=%s expected=%s jump_slots=%s missing_range=[%s..%s]",
-                            ch,
-                            quality,
-                            last_era_ms,
-                            raw_era_ms,
-                            expected_ms,
-                            jump_slots,
-                            expected_ms,
-                            max(expected_ms, raw_era_ms - SLOT_MS),
-                        )
                 else:
                     next_era_ms = max(raw_era_ms, expected_ms)
 
@@ -879,15 +836,8 @@ def splice_variant_with_era(
                 candidate_pdt_ms = pdt_ms if pdt_ms is not None else cur_ms
                 if _is_plus_one_sec_jump(candidate_pdt_ms, last_normal_end_ms):
                     cur_ms = candidate_pdt_ms - ONE_SEC_MS
-                    logger.info(
-                        "ERA girişi +1s düzeltildi (%s %s): %s -> %s",
-                        ch,
-                        quality,
-                        format_ms_pdt(candidate_pdt_ms),
-                        format_ms_pdt(cur_ms),
-                    )
 
-            if not era_url_indices:
+            if not era_url_indices and is_era_url(ch, seg_url):
                 resolved_dur, first_era_disc = resolve_first_era_duration(
                     era_url=seg_url,
                     current_dur=effective_dur,
@@ -904,7 +854,8 @@ def splice_variant_with_era(
                 and next_era_ms == last_normal_ms
             )
 
-            for tag in prefix:
+            prefix_iter = [t for t in prefix if not DISCONT_RE.match(t)] if is_crea else prefix
+            for tag in prefix_iter:
                 if not DISCONT_RE.match(tag) or tag not in out[-1:]:
                     out.append(tag)
             if need_entry_disc and (not out or not DISCONT_RE.match(out[-1])):
@@ -924,6 +875,8 @@ def splice_variant_with_era(
                     era_url_indices=era_url_indices,
                     era_pdt_indices=era_pdt_indices,
                     era_block_epochs=era_block_epochs,
+                    emitted_era_epochs=emitted_era_epochs,
+                    host_netloc=host_netloc,
                 )
 
             cur_ms = _append_era_segment(
@@ -939,7 +892,10 @@ def splice_variant_with_era(
                 era_url_indices=era_url_indices,
                 era_pdt_indices=era_pdt_indices,
                 era_block_epochs=era_block_epochs,
+                emitted_era_epochs=emitted_era_epochs,
+                host_netloc=host_netloc,
             )
+
             last_era_ms = next_era_ms
             in_era_block = True
             last_was_normal = False
@@ -953,7 +909,6 @@ def splice_variant_with_era(
         if in_era_block and last_era_ms is not None:
             is_zero_exit = dur == MIN_SECONDS
             is_short_exit = MIN_SECONDS < dur < SLOT_SECONDS
-            is_full_exit = dur == SLOT_SECONDS
 
             if is_short_exit and era_pdt_indices:
                 last_era_pdt_idx = era_pdt_indices[-1]
@@ -968,61 +923,49 @@ def splice_variant_with_era(
                 if _is_plus_one_sec_jump(candidate_exit_ms, expected_exit_ms):
                     _shift_pdt_lines_from(out, last_era_pdt_idx, -ONE_SEC_MS)
                     cur_ms -= ONE_SEC_MS
-                    _insert_before_era_end(
-                        out=out,
-                        era_url_indices=era_url_indices,
-                        era_extinf_indices=era_extinf_indices,
-                        era_pdt_indices=era_pdt_indices,
-                        tag="#EXT-X-DISCONTINUITY",
-                    )
-                    logger.info(
-                        "CREA çıkışı +1s düzeltildi (URL korunarak) (%s %s): %s -> %s",
-                        ch,
-                        quality,
-                        format_ms_pdt(candidate_exit_ms),
-                        format_ms_pdt(cur_ms),
-                    )
+
+                if normal_epoch_ms > last_era_ms:
+                    fill_cursor = last_era_ms + SLOT_MS
+                    added = 0
+                    while fill_cursor < normal_epoch_ms and added < MAX_JUMP_FILL_SLOTS:
+                        if fill_cursor not in emitted_era_epochs:
+                            cur_ms = _append_era_segment(
+                                out=out,
+                                channel=ch,
+                                quality=quality,
+                                epoch_ms=fill_cursor,
+                                dur=SLOT_SECONDS,
+                                desc="no desc",
+                                cur_ms=cur_ms,
+                                fallback_url=seg_url,
+                                era_extinf_indices=era_extinf_indices,
+                                era_url_indices=era_url_indices,
+                                era_pdt_indices=era_pdt_indices,
+                                era_block_epochs=era_block_epochs,
+                                emitted_era_epochs=emitted_era_epochs,
+                                host_netloc=host_netloc,
+                            )
+                            last_era_ms = fill_cursor
+                            added += 1
+                        fill_cursor += SLOT_MS
+
+                if era_extinf_indices:
+                    _, desc_last = parse_extinf(out[era_extinf_indices[-1]])
+                    out[era_extinf_indices[-1]] = format_extinf(SLOT_SECONDS - dur, desc_last)
 
             prev_epoch = era_block_epochs[-2] if len(era_block_epochs) >= 2 else None
-            if OVERWRITE_ERA_URL_ON_EXIT:
-                if is_short_exit:
-                    target_era_ms = normal_epoch_ms
-                elif is_full_exit:
-                    already_clean_before = (
-                        last_era_ms < normal_epoch_ms
-                        and (normal_epoch_ms - last_era_ms) <= SLOT_MS
-                    )
-                    target_era_ms = (
-                        last_era_ms if already_clean_before else max(0, normal_epoch_ms - SLOT_MS)
-                    )
-                else:
-                    target_era_ms = last_era_ms
-
-                can_apply_target = (
-                    bool(era_url_indices)
-                    and not is_zero_exit
-                    and target_era_ms != last_era_ms
-                    and (prev_epoch is None or target_era_ms != prev_epoch)
-                    and not (normal_epoch_ms < last_era_ms and target_era_ms < last_era_ms)
-                )
-                if can_apply_target:
-                    aligned_url = build_era_segment_url(ch, quality, target_era_ms)
-                    if aligned_url:
-                        out[era_url_indices[-1]] = aligned_url
-                        era_block_epochs[-1] = target_era_ms
-                        last_era_ms = target_era_ms
-
             gap_ms = normal_epoch_ms - last_era_ms
             out_of_order = normal_epoch_ms < last_era_ms
             has_collision = gap_ms == 0
 
             if has_collision and SHIFT_LAST_ERA_ON_COLLISION and era_url_indices:
                 shifted_ms = max(0, last_era_ms - SLOT_MS)
-                if prev_epoch is None or shifted_ms != prev_epoch:
-                    shifted_url = build_era_segment_url(ch, quality, shifted_ms)
+                if (prev_epoch is None or shifted_ms != prev_epoch) and shifted_ms not in emitted_era_epochs:
+                    shifted_url = build_era_segment_url(ch, quality, shifted_ms, host_netloc=host_netloc)
                     if shifted_url:
                         out[era_url_indices[-1]] = shifted_url
                         era_block_epochs[-1] = shifted_ms
+                        emitted_era_epochs.add(shifted_ms)
                         last_era_ms = shifted_ms
                         gap_ms = normal_epoch_ms - last_era_ms
                         out_of_order = normal_epoch_ms < last_era_ms
@@ -1035,7 +978,7 @@ def splice_variant_with_era(
 
             if should_skip_exit:
                 logger.warning(
-                    "Çakışan/geriye düşen çıkış segmenti atlandı (ERA devam ediyor) (%s %s): normal=%s vs last_era=%s",
+                    "Çakışan/geriye düşen çıkış segmenti atlandı (%s %s): normal=%s vs last_era=%s",
                     ch,
                     quality,
                     normal_epoch_ms,
@@ -1044,16 +987,6 @@ def splice_variant_with_era(
                 pending_exit_disc = is_zero_exit or has_collision or out_of_order or gap_ms > SLOT_MS
                 last_was_normal = False
                 continue
-
-            if (
-                not has_collision
-                and not out_of_order
-                and is_short_exit
-                and len(era_extinf_indices) >= 1
-            ):
-                if len(era_extinf_indices) >= 2:
-                    _set_extinf_value(out, era_extinf_indices[-2], SLOT_SECONDS)
-                _set_extinf_complement(out, era_extinf_indices[-1], dur)
 
             if emit_exit_disc or is_zero_exit or has_collision or out_of_order or gap_ms > SLOT_MS:
                 out.append("#EXT-X-DISCONTINUITY")
@@ -1120,6 +1053,20 @@ def splice_variant_with_era(
     return "\n".join(out) + "\n"
 
 
+@app.route("/timestamp.txt")
+def timestamp_txt():
+    ensure_timestamp_thread()
+    ts_ms = align_unix_ms_to_slot()
+    with STATE_LOCK:
+        global LATEST_TIMESTAMP_MS
+        LATEST_TIMESTAMP_MS = ts_ms
+    return Response(
+        f"{ts_ms}\n",
+        mimetype="text/plain; charset=utf-8",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @app.route("/<path:subpath>", methods=["OPTIONS"])
 def cors_preflight(subpath: str):
     return Response("", status=204)
@@ -1127,9 +1074,11 @@ def cors_preflight(subpath: str):
 
 @app.route("/health")
 def health():
+    ensure_timestamp_thread()
     with STATE_LOCK:
         return jsonify(
             status="ok",
+            timestamp_ms=LATEST_TIMESTAMP_MS,
             channels=list(CHANNELS.keys()),
             era_bases={k: get_era_base(k) for k in CHANNELS},
             variants_cached=[f"{k[0]}:{k[1]}" for k in VARIANT_CACHE.keys()],
@@ -1183,6 +1132,7 @@ def variant_channel(channel: str, quality: str, ch_name: str | None = None):
         max_segments=max_segments,
         use_302_routes=use_302,
         skip_bad_exit=skip_bad_exit,
+        host_netloc=request.host,
     )
     return Response(
         rendered,
@@ -1207,4 +1157,6 @@ def segment_redirect(channel: str, ch_name: str, quality: str, sequence: int):
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=False, threaded=True)
+    ensure_timestamp_thread()
+    port = int(os.environ.get("PORT", "5000"))
+    app.run(host="0.0.0.0", port=port, debug=False, threaded=True)
