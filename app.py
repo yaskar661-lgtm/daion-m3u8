@@ -613,10 +613,22 @@ def splice_variant_with_era(
                 base_ts_ms = last_normal_ms if last_normal_ms is not None else raw_era_ms
                 extra_slot = 1 if (last_normal_dur is not None and last_normal_dur == SLOT_SECONDS) else 0
                 next_era_ms = max(0, ((base_ts_ms // SLOT_MS) + slot_shift + extra_slot) * SLOT_MS)
+                if last_normal_ms is not None and next_era_ms == last_normal_ms:
+                    next_era_ms += SLOT_MS
                 pre_crea_ts_ms = next_era_ms
             else:
                 effective_dur = dur
-                next_era_ms = max(raw_era_ms, (last_era_ms or raw_era_ms) + SLOT_MS)
+                expected_ms = (last_era_ms or raw_era_ms) + SLOT_MS
+                if raw_era_ms > expected_ms + SLOT_MS:
+                    logger.warning(
+                        "ERA 2-slot atlama tespit edildi (%s %s): %s -> %s (beklenen=%s)",
+                        ch,
+                        quality,
+                        last_era_ms,
+                        raw_era_ms,
+                        expected_ms,
+                    )
+                next_era_ms = max(raw_era_ms, expected_ms)
 
             era_url = build_era_segment_url(ch, quality, next_era_ms)
             chosen_url = era_url if era_url else seg_url
@@ -645,56 +657,74 @@ def splice_variant_with_era(
             cur_ms += dur_to_ms(effective_dur)
             continue
 
-        # Normal yayına dönüş: son ERA URL'sini SLOT_MS ileri taşı, öncekini 10s yap, son ERA'ya 10 - dur ekle
+        # Normal yayına dönüş:
+        # - dur < 10s: son ERA epoch'unu normal_epoch_ms ile hizala, süreyi (10 - dur) yap
+        # - dur == 10s: gereksiz değilse (çakışık/gerideyse) normal_epoch_ms - SLOT_MS yap
         normal_epoch_ms = extract_epoch_ms(seg_url, fallback_ms=cur_ms)
         if in_era_block and last_era_ms is not None:
+            prev_epoch = era_block_epochs[-2] if len(era_block_epochs) >= 2 else None
+            is_short_exit = Decimal("0") < dur < SLOT_SECONDS
+            is_full_exit = dur == SLOT_SECONDS
+
+            if is_short_exit:
+                target_era_ms = normal_epoch_ms
+            elif is_full_exit:
+                already_clean_before = (
+                    last_era_ms < normal_epoch_ms
+                    and (normal_epoch_ms - last_era_ms) <= SLOT_MS
+                )
+                target_era_ms = last_era_ms if already_clean_before else max(0, normal_epoch_ms - SLOT_MS)
+            else:
+                target_era_ms = last_era_ms
+
+            can_apply_target = (
+                bool(era_url_indices)
+                and target_era_ms != last_era_ms
+                and (prev_epoch is None or target_era_ms != prev_epoch)
+            )
+
+            if can_apply_target:
+                aligned_url = build_era_segment_url(ch, quality, target_era_ms)
+                if aligned_url:
+                    out[era_url_indices[-1]] = aligned_url
+                    era_block_epochs[-1] = target_era_ms
+                    last_era_ms = target_era_ms
+
             gap_ms = normal_epoch_ms - last_era_ms
+            out_of_order = normal_epoch_ms < last_era_ms
             has_collision = gap_ms == 0
 
-            if len(era_url_indices) >= 2 and Decimal("0") < dur < SLOT_SECONDS:
-                shifted_era_ms = last_era_ms + SLOT_MS
-                prev_epoch = era_block_epochs[-2] if len(era_block_epochs) >= 2 else None
-                if shifted_era_ms != normal_epoch_ms and shifted_era_ms != prev_epoch:
-                    shifted_url = build_era_segment_url(ch, quality, shifted_era_ms)
-                    if shifted_url:
-                        out[era_url_indices[-1]] = shifted_url
-                        era_block_epochs[-1] = shifted_era_ms
-                        last_era_ms = shifted_era_ms
-                        gap_ms = normal_epoch_ms - last_era_ms
-                        has_collision = gap_ms == 0
-                        _set_extinf_value(out, era_extinf_indices[-2], SLOT_SECONDS)
-                        _set_extinf_complement(out, era_extinf_indices[-1], dur)
-
             if has_collision and era_url_indices:
-                fixed_era_ms = max(0, last_era_ms - SLOT_MS)
-                can_shift_back = len(era_block_epochs) < 2 or fixed_era_ms != era_block_epochs[-2]
-                if can_shift_back:
-                    fixed_url = build_era_segment_url(ch, quality, fixed_era_ms)
-                    if fixed_url:
-                        out[era_url_indices[-1]] = fixed_url
-                        last_era_ms = fixed_era_ms
+                fallback_ms = max(0, last_era_ms - SLOT_MS)
+                if prev_epoch is None or fallback_ms != prev_epoch:
+                    fallback_url = build_era_segment_url(ch, quality, fallback_ms)
+                    if fallback_url:
+                        out[era_url_indices[-1]] = fallback_url
+                        era_block_epochs[-1] = fallback_ms
+                        last_era_ms = fallback_ms
                         gap_ms = normal_epoch_ms - last_era_ms
-                        has_collision = normal_epoch_ms <= last_era_ms
+                        out_of_order = normal_epoch_ms < last_era_ms
+                        has_collision = gap_ms == 0
                         logger.warning(
                             "Epoch çakışması giderildi (%s %s): %s -> %s (normal=%s)",
                             ch,
                             quality,
                             normal_epoch_ms,
-                            fixed_era_ms,
+                            fallback_ms,
                             normal_epoch_ms,
                         )
 
-            reached_slot = -SLOT_MS <= gap_ms <= SLOT_MS
             if (
                 not has_collision
-                and reached_slot
-                and len(era_extinf_indices) >= 2
-                and Decimal("0") < dur < SLOT_SECONDS
+                and not out_of_order
+                and is_short_exit
+                and len(era_extinf_indices) >= 1
             ):
-                _set_extinf_value(out, era_extinf_indices[-2], SLOT_SECONDS)
+                if len(era_extinf_indices) >= 2:
+                    _set_extinf_value(out, era_extinf_indices[-2], SLOT_SECONDS)
                 _set_extinf_complement(out, era_extinf_indices[-1], dur)
 
-            if has_collision or normal_epoch_ms <= last_era_ms or gap_ms > SLOT_MS:
+            if has_collision or out_of_order or gap_ms > SLOT_MS:
                 out.append("#EXT-X-DISCONTINUITY")
 
             in_era_block = False
