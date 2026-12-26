@@ -639,19 +639,22 @@ def splice_variant_with_era(
             cur_ms += dur_to_ms(effective_dur)
             continue
 
-        # Normal yayına dönüş: 1 slot tolerans (-SLOT_MS <= gap_ms <= SLOT_MS) ve aynı-epoch çakışma çözümü
+        # Normal yayına dönüş: çakışmasız geçiş + 1 slot tolerans
         normal_epoch_ms = extract_epoch_ms(seg_url, fallback_ms=cur_ms)
         if in_era_block and last_era_ms is not None:
             gap_ms = normal_epoch_ms - last_era_ms
+            has_collision = gap_ms == 0
 
-            if gap_ms == 0 and era_url_indices:
+            if has_collision and era_url_indices:
                 fixed_era_ms = max(0, last_era_ms - SLOT_MS)
-                if len(era_block_epochs) < 2 or fixed_era_ms != era_block_epochs[-2]:
+                can_shift_back = len(era_block_epochs) < 2 or fixed_era_ms != era_block_epochs[-2]
+                if can_shift_back:
                     fixed_url = build_era_segment_url(ch, quality, fixed_era_ms)
                     if fixed_url:
                         out[era_url_indices[-1]] = fixed_url
                         last_era_ms = fixed_era_ms
                         gap_ms = normal_epoch_ms - last_era_ms
+                        has_collision = normal_epoch_ms <= last_era_ms
                         logger.warning(
                             "Epoch çakışması giderildi (%s %s): %s -> %s (normal=%s)",
                             ch,
@@ -661,16 +664,16 @@ def splice_variant_with_era(
                             normal_epoch_ms,
                         )
 
-            reached_slot_or_overlap = -SLOT_MS <= gap_ms <= SLOT_MS
-            if reached_slot_or_overlap and len(era_extinf_indices) >= 2 and Decimal("0") < dur < SLOT_SECONDS:
+            reached_slot = -SLOT_MS <= gap_ms <= SLOT_MS
+            if (
+                not has_collision
+                and reached_slot
+                and len(era_extinf_indices) >= 2
+                and Decimal("0") < dur < SLOT_SECONDS
+            ):
                 _set_extinf_complement(out, era_extinf_indices[-1], dur)
 
-            if (
-                normal_epoch_ms <= last_era_ms
-                or gap_ms > SLOT_MS
-                or not out
-                or not DISCONT_RE.match(out[-1])
-            ):
+            if has_collision or normal_epoch_ms <= last_era_ms or gap_ms > SLOT_MS:
                 out.append("#EXT-X-DISCONTINUITY")
 
             in_era_block = False
