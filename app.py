@@ -639,7 +639,7 @@ def splice_variant_with_era(
             cur_ms += dur_to_ms(effective_dur)
             continue
 
-        # Normal yayına dönüş: 1 slot tolerans (-SLOT_MS <= gap_ms <= SLOT_MS)
+        # Normal yayına dönüş: 1 slot tolerans (-SLOT_MS <= gap_ms <= SLOT_MS) ve aynı-epoch çakışma çözümü
         normal_epoch_ms = extract_epoch_ms(seg_url, fallback_ms=cur_ms)
         if in_era_block and last_era_ms is not None:
             gap_ms = normal_epoch_ms - last_era_ms
@@ -661,7 +661,7 @@ def splice_variant_with_era(
                             normal_epoch_ms,
                         )
 
-            reached_slot_or_overlap = (-SLOT_MS <= gap_ms <= SLOT_MS)
+            reached_slot_or_overlap = -SLOT_MS <= gap_ms <= SLOT_MS
             if reached_slot_or_overlap and len(era_extinf_indices) >= 2 and Decimal("0") < dur < SLOT_SECONDS:
                 _set_extinf_complement(out, era_extinf_indices[-1], dur)
 
