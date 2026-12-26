@@ -162,7 +162,6 @@ def build_era_segment_url(channel: str, quality: str, seg_unix_by_ms: int) -> st
         return None
     name = get_era_name(channel)
     q = quality if quality in QUALITY_MAP else "720p"
-    # Türknet ERCdn formatı: {base}{name}/{name}_{quality}-{ts_ms}_era.ts
     return f"{base}{name}/{name}_{q}-{seg_unix_by_ms}_era.ts"
 
 
@@ -530,7 +529,6 @@ def splice_variant_with_era(
                 )
                 effective_dur = (SLOT_SECONDS - entry_short_dur) if entry_short_dur is not None else SLOT_SECONDS
 
-                # crea öncesi timestamp baz alınır (PDT hizalaması yok)
                 base_ts_ms = last_normal_ms if last_normal_ms is not None else cur_ms
                 extra_slot = 1 if (last_normal_dur is not None and last_normal_dur == SLOT_SECONDS) else 0
                 next_era_ms = max(0, ((base_ts_ms // SLOT_MS) + slot_shift + extra_slot) * SLOT_MS)
@@ -592,12 +590,17 @@ def splice_variant_with_era(
             cur_ms += dur_to_ms(effective_dur)
             continue
 
-        # Normal yayına dönüş: çıkışta segment < 10s ise ERA bloğunun son segmentini (10 - dur) yap
+        # Normal yayına dönüş: normal segmentlerin #EXTINF süresini bozma
         normal_epoch_ms = extract_epoch_ms(seg_url, fallback_ms=cur_ms)
         if in_era_block and last_era_ms is not None:
             if len(era_extinf_indices) >= 2 and Decimal("0") < dur < SLOT_SECONDS:
                 _set_extinf_complement(out, era_extinf_indices[-1], dur)
-            if abs(normal_epoch_ms - last_era_ms) >= SLOT_MS or not out or not DISCONT_RE.match(out[-1]):
+            if (
+                normal_epoch_ms <= last_era_ms
+                or abs(normal_epoch_ms - last_era_ms) >= SLOT_MS
+                or not out
+                or not DISCONT_RE.match(out[-1])
+            ):
                 out.append("#EXT-X-DISCONTINUITY")
             in_era_block = False
             last_era_ms = None
