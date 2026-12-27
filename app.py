@@ -94,7 +94,7 @@ MAX_SEGMENTS = 0
 MASTER_TTL_SEC = 10.0
 VARIANT_TTL_SEC = 1.5
 STALE_MAX_SEC = 300.0
-NEG_COOLDOWN_SEC = 5.0
+NEG_COOLDOWN_SEC = 3.0
 MIN_SECONDS = Decimal("0")
 SLOT_SECONDS = Decimal("10")
 SLOT_MS = 10_000
@@ -106,11 +106,11 @@ SHIFT_LAST_ERA_ON_COLLISION = False
 OVERWRITE_ERA_URL_ON_EXIT = False
 SKIP_BACKWARD_EXIT_SEGMENTS = True
 SKIP_COLLIDING_EXIT_SEGMENTS = True
-TS_POLL_INTERVAL_SEC = 1.25
-TS_MAX_AGE_SEC = 1.0
+TS_POLL_INTERVAL_SEC = 0.8
+TS_MAX_AGE_SEC = 0.6
 MAX_TS_DRIFT_MS = 30_000
-HTTP_TIMEOUT = (1.5, 3.5)
-POLL_HTTP_TIMEOUT = (1.0, 2.0)
+HTTP_TIMEOUT = (1.2, 3.0)
+POLL_HTTP_TIMEOUT = (0.6, 1.4)
 EPOCH_ZERO = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 HEADERS = {
@@ -141,11 +141,11 @@ def _build_session() -> requests.Session:
     sess.headers.update(HEADERS)
     retry = Retry(
         total=1,
-        backoff_factor=0.15,
+        backoff_factor=0.1,
         status_forcelist=(429, 500, 502, 503, 504),
         allowed_methods=("GET", "HEAD"),
     )
-    adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32, max_retries=retry)
+    adapter = HTTPAdapter(pool_connections=32, pool_maxsize=64, max_retries=retry)
     sess.mount("https://", adapter)
     sess.mount("http://", adapter)
     return sess
@@ -168,7 +168,7 @@ SEQ_URL_MAP: OrderedDict[tuple[str, str, int], str] = OrderedDict()
 # channel -> {"hash": str, "last_extracted_ms": int, "current_ms": int, "last_url": str}
 LAST_1080P_TS_STATE: dict[str, dict[str, object]] = {}
 TS_POLL_THREAD_STARTED = False
-TS_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="ts-poller")
+TS_EXECUTOR = ThreadPoolExecutor(max_workers=6, thread_name_prefix="ts-poller")
 
 
 @app.after_request
@@ -292,16 +292,30 @@ def _apply_1080p_manifest_timestamp(channel: str, raw_m3u8: str) -> int:
         return current_ms
 
 
+def _fallback_1080p_url(channel: str) -> str:
+    master_url = str(CHANNELS[channel]["master_url"])
+    base, _, qs = master_url.partition("?")
+    if base.endswith(".m3u8"):
+        base = base[:-5] + "_1080p.m3u8"
+    return f"{base}?{qs}" if qs else base
+
+
 def _refresh_channel_ts_worker(ch: str) -> None:
     lock = CHANNEL_POLL_LOCKS.get(ch)
     if lock is not None and not lock.acquire(blocking=False):
         return
     try:
-        _, variants = get_master_and_variants(ch)
         with STATE_LOCK:
-            variant_url = variants.get("1080p") or VARIANT_LAST_GOOD_URL.get((ch, "1080p"))
+            variant_url = VARIANT_LAST_GOOD_URL.get((ch, "1080p"))
+            entry = MASTER_CACHE.get(ch)
+            if not variant_url and entry is not None:
+                variants_map = entry.get("variants")
+                if isinstance(variants_map, dict):
+                    variant_url = variants_map.get("1080p")
+
         if not variant_url:
-            return
+            variant_url = _fallback_1080p_url(ch)
+            TS_EXECUTOR.submit(get_master_and_variants, ch)
 
         raw_m3u8 = fetch_text(variant_url, timeout=POLL_HTTP_TIMEOUT)
         ts = time.monotonic()
@@ -348,15 +362,15 @@ def get_channel_timestamp_nonblocking(channel: str) -> int:
         if st is not None:
             return int(st["current_ms"])  # type: ignore[arg-type]
 
-    # İlk açılışta henüz hiç veri yoksa tek seferlik kısa bekleme ile seed'le
+    # İlk açılışta henüz hiç veri yoksa tek seferlik çok kısa seed beklemesi
     trigger_channel_ts_refresh_async(ch, force=True)
-    deadline = time.monotonic() + 0.4
+    deadline = time.monotonic() + 0.25
     while time.monotonic() < deadline:
         with STATE_LOCK:
             st = LAST_1080P_TS_STATE.get(ch)
             if st is not None:
                 return int(st["current_ms"])  # type: ignore[arg-type]
-        time.sleep(0.05)
+        time.sleep(0.025)
 
     return (int(time.time() * 1000) // ONE_SEC_MS) * ONE_SEC_MS
 
@@ -365,7 +379,7 @@ def _continuous_1080p_ts_loop() -> None:
     while True:
         for ch in list(CHANNELS.keys()):
             trigger_channel_ts_refresh_async(ch, force=False)
-            time.sleep(random.uniform(0.05, 0.15))
+            time.sleep(random.uniform(0.02, 0.06))
         time.sleep(TS_POLL_INTERVAL_SEC)
 
 
@@ -381,6 +395,9 @@ def ensure_continuous_ts_thread() -> None:
         )
         t.start()
         TS_POLL_THREAD_STARTED = True
+        for ch in CHANNELS:
+            TS_EXECUTOR.submit(get_master_and_variants, ch)
+            trigger_channel_ts_refresh_async(ch, force=True)
 
 
 def build_era_segment_url(
@@ -468,7 +485,7 @@ def get_master_and_variants(channel: str) -> tuple[str, dict[str, str]]:
             return str(entry["text"]), dict(entry["variants"])  # type: ignore[arg-type]
 
     try:
-        master_text = fetch_text(master_url)
+        master_text = fetch_text(master_url, timeout=POLL_HTTP_TIMEOUT)
     except requests.RequestException:
         with STATE_LOCK:
             entry = MASTER_CACHE.get(ch)
@@ -845,6 +862,7 @@ def splice_variant_with_era(
 
     out: list[str] = list(header)
     cur_ms: int = first_pdt_ms
+    last_normal_ms: int | None = None
     last_normal_dur: Decimal | None = None
     last_normal_end_ms: int | None = None
     last_was_normal = False
@@ -1043,6 +1061,7 @@ def splice_variant_with_era(
             era_pdt_indices = []
             era_block_epochs = []
 
+        last_normal_ms = normal_epoch_ms
         last_normal_dur = dur
         last_was_normal = True
 
@@ -1104,7 +1123,7 @@ def channel_timestamp_txt(channel: str):
     return Response(
         f"{ts_ms}\n",
         mimetype="text/plain; charset=utf-8",
-        headers={"Cache-Control": "no-store"},
+        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
     )
 
 
