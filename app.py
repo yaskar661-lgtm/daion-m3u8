@@ -100,6 +100,8 @@ CHANNELS: dict[str, dict[str, object]] = {
     },
 }
 
+EURO_MEDIACENTER_SHOWTV_URL = "https://www.euromediacenter.com/show-tv-6192-6192.m3u8"
+
 MAX_SEGMENTS = 0
 MASTER_TTL_SEC = 10.0
 VARIANT_TTL_SEC = 1.5
@@ -163,6 +165,7 @@ SEG_MS_EPOCH_RE = re.compile(r"-(\d{10,})(?:_era)?\.ts$", re.IGNORECASE)
 ERA_EPOCH_RE = re.compile(r"-(1\d{9,12})(?:_era)?\.ts(?:\?|$)", re.IGNORECASE)
 URL_EPOCH_RE = re.compile(r"[-_](\d{10,})(?:_era)?\.ts(?:\?|$)", re.IGNORECASE)
 QUALITY_TOKEN_RE = re.compile(r"(1080p|720p|480p|360p)", re.IGNORECASE)
+EURO_QUALITY_RE = re.compile(r"(?:720p|1080p|480p|360p)", re.IGNORECASE)
 
 
 def _build_session() -> requests.Session:
@@ -326,6 +329,58 @@ def fetch_text(url: str, timeout: tuple[float, float] = HTTP_TIMEOUT) -> str:
     return resp.text
 
 
+def fetch_showtv_euromediacenter_for_quality(target_quality: str) -> str:
+    q = target_quality if target_quality in QUALITY_MAP else "720p"
+    cache_key = ("showtv", f"euro:{q}")
+    now = time.monotonic()
+    stale: str | None = None
+
+    with STATE_LOCK:
+        cached = EXTERNAL_QUALITY_CACHE.get(cache_key)
+        if cached is not None:
+            exp, stored_at, text = cached
+            if now < exp:
+                return text
+            if (now - stored_at) <= EXTERNAL_QUALITY_STALE_SEC:
+                stale = text
+
+    def _refresh() -> str:
+        resp = requests.get(
+            EURO_MEDIACENTER_SHOWTV_URL,
+            headers={
+                "User-Agent": HEADERS["User-Agent"],
+                "Referer": "https://www.euromediacenter.com/",
+            },
+            timeout=EXTERNAL_QUALITY_TIMEOUT,
+        )
+        resp.raise_for_status()
+        text = resp.text
+        if "#EXTM3U" not in text:
+            raise ValueError("Geçersiz euromediacenter M3U8")
+
+        base_dir = EURO_MEDIACENTER_SHOWTV_URL.rsplit("/", 1)[0] + "/"
+        out: list[str] = []
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith("#"):
+                out.append(line)
+                continue
+            full_url = normalize_url(line, base_dir)
+            out.append(EURO_QUALITY_RE.sub(q, full_url))
+        rendered = "\n".join(out) + "\n"
+        t = time.monotonic()
+        with STATE_LOCK:
+            EXTERNAL_QUALITY_CACHE[cache_key] = (t + EXTERNAL_QUALITY_TTL_SEC, t, rendered)
+        return rendered
+
+    if stale is not None:
+        TS_EXECUTOR.submit(_refresh)
+        return stale
+    return _refresh()
+
+
 def _fetch_single_ercdn_candidate(
     channel: str,
     candidate_quality: str,
@@ -367,7 +422,6 @@ def _probe_ercdn_parallel(channel: str) -> tuple[str, str, str] | None:
                 cand_q, cand_url, cand_text = res
                 if best_result is None or idx < best_result[0]:
                     best_result = (idx, cand_q, cand_url, cand_text)
-                # İlk başarılı yanıtı bekleyip diğerlerini iptal etmeye çalış
                 if idx == 0:
                     break
         if best_result is None:
@@ -381,7 +435,6 @@ def get_ercdn_variant_for_quality(
     channel: str,
     requested_quality: str,
 ) -> tuple[str, str] | None:
-    """showtv dışındaki kanallar için paralel ERCdn taramasıyla en hızlı çalışan varyantı döner."""
     ch = resolve_channel(channel)
     if ch == "showtv":
         return None
@@ -440,40 +493,6 @@ def get_ercdn_variant_for_quality(
     found_q, _, raw_text = probed
     rewritten = _rewrite_m3u8_for_quality(raw_text, era_base_dir, requested_quality, True)
     return rewritten, f"ercdn_probe_live:{found_q}"
-
-
-def _get_external_quality_m3u8(channel: str, quality: str, source_url: str) -> str:
-    ch = resolve_channel(channel)
-    key = (ch, quality)
-    now = time.monotonic()
-    stale: str | None = None
-
-    with STATE_LOCK:
-        cached = EXTERNAL_QUALITY_CACHE.get(key)
-        if cached is not None:
-            exp, stored_at, text = cached
-            if now < exp:
-                return text
-            if (now - stored_at) <= EXTERNAL_QUALITY_STALE_SEC:
-                stale = text
-
-    def _refresh() -> str:
-        resp = SESSION.get(source_url, timeout=EXTERNAL_QUALITY_TIMEOUT)
-        resp.raise_for_status()
-        text = resp.text
-        if "#EXTM3U" not in text:
-            raise ValueError("Geçersiz dış M3U8 içeriği")
-        base_dir = source_url.rsplit("/", 1)[0] + "/"
-        normalized = _rewrite_m3u8_for_quality(text, base_dir, quality, rewrite_quality=False)
-        t = time.monotonic()
-        with STATE_LOCK:
-            EXTERNAL_QUALITY_CACHE[key] = (t + EXTERNAL_QUALITY_TTL_SEC, t, normalized)
-        return normalized
-
-    if stale is not None:
-        TS_EXECUTOR.submit(_refresh)
-        return stale
-    return _refresh()
 
 
 def _stable_1080p_url_from_channel(channel: str) -> str:
@@ -1882,6 +1901,11 @@ def showtv_short_variant(quality: str):
     return variant_channel("showtv", quality, "showtv")
 
 
+@app.route("/showtv/showtv_<quality>.m3u8", methods=["GET", "POST"])
+def showtv_named_variant(quality: str):
+    return variant_channel("showtv", quality, "showtv")
+
+
 @app.route("/<channel>/<ch_name>_<quality>.m3u8", methods=["GET", "POST"])
 def variant_channel(channel: str, quality: str, ch_name: str | None = None):
     if channel not in CHANNELS or quality not in QUALITY_MAP:
@@ -1916,17 +1940,16 @@ def variant_channel(channel: str, quality: str, ch_name: str | None = None):
             headers={"Cache-Control": "no-store", "X-Upstream-Source": "post"},
         )
 
-    # 1) showtv için kalite bazlı dış kaynak override (örn. 720p -> euromediacenter)
-    override_url = get_quality_override_url(channel, quality)
-    if override_url:
+    # 1) showtv için euromediacenter çekip re.sub ile istenen kaliteye çevir
+    if channel == "showtv":
         try:
-            ext_m3u8 = _get_external_quality_m3u8(channel, quality, override_url)
+            ext_m3u8 = fetch_showtv_euromediacenter_for_quality(quality)
             if use_302:
                 ext_m3u8 = splice_variant_with_era(
                     channel=channel,
                     quality=quality,
                     source_m3u8=ext_m3u8,
-                    source_base_url=override_url.rsplit("/", 1)[0] + "/",
+                    source_base_url=EURO_MEDIACENTER_SHOWTV_URL.rsplit("/", 1)[0] + "/",
                     max_segments=max_segments,
                     use_302_routes=True,
                     skip_bad_exit=skip_bad_exit,
@@ -1935,12 +1958,15 @@ def variant_channel(channel: str, quality: str, ch_name: str | None = None):
             return Response(
                 ext_m3u8,
                 mimetype="application/vnd.apple.mpegurl",
-                headers={"Cache-Control": "no-store", "X-Upstream-Source": "override_external"},
+                headers={
+                    "Cache-Control": "no-store",
+                    "X-Upstream-Source": f"euromediacenter_re_sub:{quality}",
+                },
             )
         except Exception as exc:
-            logger.warning("Override kaynak başarısız (%s %s): %s", channel, quality, exc)
+            logger.warning("showtv euromediacenter başarısız (%s): %s", quality, exc)
 
-    # 2) showtv dışındaki kanallar için paralel ERCdn taraması (360p, 480p, 720p, 1080p; bloomberght 360/480/720)
+    # 2) showtv dışındaki kanallar için paralel ERCdn taraması
     if channel != "showtv":
         ercdn_res = get_ercdn_variant_for_quality(channel, quality)
         if ercdn_res is not None:
@@ -1962,7 +1988,7 @@ def variant_channel(channel: str, quality: str, ch_name: str | None = None):
                 headers={"Cache-Control": "no-store", "X-Upstream-Source": ercdn_tag},
             )
 
-    # 3) Tekil ERCdn isteği başarısızsa / timeout olursa daioncdn + CREA anında ERA splice fallback
+    # 3) Fallback: daioncdn + CREA anında ERA splice
     try:
         source_m3u8, variant_url = _get_variant_cached_swr(channel, quality)
         variant_base_url = variant_url.rsplit("/", 1)[0] + "/"
