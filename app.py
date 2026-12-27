@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 import hashlib
@@ -33,6 +33,7 @@ CHANNELS: dict[str, dict[str, object]] = {
         "era_base": "https://rkhubpaomb.turknet.ercdn.net/fwjkgpasof/",
         "era_name": "tv8",
         "era_slot_shift": 0,
+        "era_skip_colliding_exit": True,
     },
     "tv8bucuk": {
         "master_url": (
@@ -42,6 +43,7 @@ CHANNELS: dict[str, dict[str, object]] = {
         "era_base": "https://rkhubpaomb.turknet.ercdn.net/fwjkgpasof/",
         "era_name": "tv8bucuk",
         "era_slot_shift": 0,
+        "era_skip_colliding_exit": True,
     },
     "showtv": {
         "master_url": (
@@ -51,6 +53,10 @@ CHANNELS: dict[str, dict[str, object]] = {
         "era_base": "https://rmtftbjlne.turknet.ercdn.net/bpeytmnqyp/",
         "era_name": "showtv",
         "era_slot_shift": 0,
+        "era_skip_colliding_exit": False,
+        "quality_source_overrides": {
+            "720p": "https://www.euromediacenter.com/show-tv-6192-6192.m3u8",
+        },
     },
     "haberturktv": {
         "master_url": (
@@ -60,6 +66,7 @@ CHANNELS: dict[str, dict[str, object]] = {
         "era_base": "https://rmtftbjlne.turknet.ercdn.net/bpeytmnqyp/",
         "era_name": "haberturktv",
         "era_slot_shift": 0,
+        "era_skip_colliding_exit": True,
     },
     "bloomberght": {
         "master_url": (
@@ -69,6 +76,7 @@ CHANNELS: dict[str, dict[str, object]] = {
         "era_base": "https://rmtftbjlne.turknet.ercdn.net/bpeytmnqyp/",
         "era_name": "bloomberght",
         "era_slot_shift": 0,
+        "era_skip_colliding_exit": True,
     },
     "htspor": {
         "master_url": (
@@ -78,6 +86,7 @@ CHANNELS: dict[str, dict[str, object]] = {
         "era_base": "https://rmtftbjlne.turknet.ercdn.net/bpeytmnqyp/",
         "era_name": "ht-spor",
         "era_slot_shift": 0,
+        "era_skip_colliding_exit": True,
     },
     "showturk": {
         "master_url": (
@@ -87,6 +96,7 @@ CHANNELS: dict[str, dict[str, object]] = {
         "era_base": "https://rmtftbjlne.turknet.ercdn.net/bpeytmnqyp/",
         "era_name": "showturk",
         "era_slot_shift": 0,
+        "era_skip_colliding_exit": False,
     },
 }
 
@@ -116,6 +126,16 @@ TS_MAX_AGE_SEC = 0.6
 MAX_TS_DRIFT_MS = 30_000
 HTTP_TIMEOUT = (1.2, 3.0)
 POLL_HTTP_TIMEOUT = (0.6, 1.4)
+ERA_PROBE_TIMEOUT = (0.5, 1.2)
+ERA_PROBE_MAX_WORKERS = 4
+ERA_PROBE_TTL_SEC = 1.2
+ERA_PROBE_STALE_SEC = 15.0
+ERA_PROBE_NEG_COOLDOWN_SEC = 2.5
+
+EXTERNAL_QUALITY_TTL_SEC = 2.0
+EXTERNAL_QUALITY_STALE_SEC = 30.0
+EXTERNAL_QUALITY_TIMEOUT = (0.8, 2.0)
+
 EPOCH_ZERO = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 HEADERS = {
@@ -130,6 +150,9 @@ QUALITY_MAP = {
     "360p": ("640x360", "550000", "500000"),
 }
 
+DEFAULT_ERA_PROBE_ORDER = ("360p", "480p", "720p", "1080p")
+BLOOMBERG_ERA_PROBE_ORDER = ("360p", "480p", "720p")
+
 EXTINF_RE = re.compile(r"^#EXTINF:([0-9]+(?:\.[0-9]+)?)(?:,(.*))?$")
 ADV_PAIR_RE = re.compile(r"ADV-(?:IN|OUT|TYPE)=[^,\s]+", re.IGNORECASE)
 TARGET_DUR_RE = re.compile(r"^#EXT-X-TARGETDURATION:(\d+)")
@@ -139,6 +162,7 @@ SCHEME_RE = re.compile(r"^https?://", re.IGNORECASE)
 SEG_MS_EPOCH_RE = re.compile(r"-(\d{10,})(?:_era)?\.ts$", re.IGNORECASE)
 ERA_EPOCH_RE = re.compile(r"-(1\d{9,12})(?:_era)?\.ts(?:\?|$)", re.IGNORECASE)
 URL_EPOCH_RE = re.compile(r"[-_](\d{10,})(?:_era)?\.ts(?:\?|$)", re.IGNORECASE)
+QUALITY_TOKEN_RE = re.compile(r"(1080p|720p|480p|360p)", re.IGNORECASE)
 
 
 def _build_session() -> requests.Session:
@@ -169,13 +193,17 @@ VARIANT_CACHE: dict[tuple[str, str], tuple[float, float, str]] = {}
 VARIANT_RAW_CREA_MAP: dict[tuple[str, str], dict[str, object]] = {}
 VARIANT_LAST_GOOD_URL: dict[tuple[str, str], str] = {}
 VARIANT_LAST_RENDERED: dict[tuple[str, str], str] = {}
+EXTERNAL_QUALITY_CACHE: dict[tuple[str, str], tuple[float, float, str]] = {}
+ERA_PROBE_CACHE: dict[str, tuple[float, float, str, str]] = {}
+ERA_PROBE_NEG_UNTIL: dict[str, float] = {}
+ERA_PROBE_IN_FLIGHT: set[str] = set()
 SEQ_URL_MAP: OrderedDict[tuple[str, str, int], str] = OrderedDict()
 
 LAST_1080P_TS_STATE: dict[str, dict[str, object]] = {}
 CREA_STATE: dict[str, dict[str, object]] = {}
 CREA_BREAK_STATE: dict[str, dict[str, object]] = {}
 TS_POLL_THREAD_STARTED = False
-TS_EXECUTOR = ThreadPoolExecutor(max_workers=6, thread_name_prefix="ts-poller")
+TS_EXECUTOR = ThreadPoolExecutor(max_workers=8, thread_name_prefix="ts-poller")
 
 
 @app.after_request
@@ -202,6 +230,14 @@ def get_era_name(channel: str) -> str:
     return str(CHANNELS[ch].get("era_name") or ch).strip("/")
 
 
+def get_era_base_dir(channel: str) -> str:
+    base = get_era_base(channel)
+    name = get_era_name(channel)
+    if not base:
+        return ""
+    return f"{base}{name}/" if name else base
+
+
 def get_era_slot_shift(channel: str) -> int:
     ch = resolve_channel(channel)
     raw = CHANNELS[ch].get("era_slot_shift", 0)
@@ -209,6 +245,29 @@ def get_era_slot_shift(channel: str) -> int:
         return int(raw)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return 0
+
+
+def get_era_skip_colliding_exit(channel: str) -> bool:
+    ch = resolve_channel(channel)
+    raw = CHANNELS[ch].get("era_skip_colliding_exit", SKIP_COLLIDING_EXIT_SEGMENTS)
+    return bool(raw)
+
+
+def get_era_probe_order(channel: str) -> tuple[str, ...]:
+    ch = resolve_channel(channel)
+    if ch == "bloomberght":
+        return BLOOMBERG_ERA_PROBE_ORDER
+    return DEFAULT_ERA_PROBE_ORDER
+
+
+def get_quality_override_url(channel: str, quality: str) -> str | None:
+    ch = resolve_channel(channel)
+    overrides = CHANNELS[ch].get("quality_source_overrides")
+    if isinstance(overrides, dict):
+        val = overrides.get(quality)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
 
 
 def is_crea_url(url: str) -> bool:
@@ -230,8 +289,35 @@ def normalize_url(line: str, base_url: str) -> str:
     if SCHEME_RE.match(cleaned):
         full = cleaned
     else:
-        full = urljoin(base_url.rstrip("/") + "/", cleaned.lstrip("/"))
+        base = base_url if base_url.endswith("/") else base_url.rstrip("/") + "/"
+        full = urljoin(base, cleaned.lstrip("/"))
     return full[:-1] if full.endswith("?") else full
+
+
+def rewrite_quality_in_url(url: str, target_quality: str) -> str:
+    q = target_quality if target_quality in QUALITY_MAP else "720p"
+    return QUALITY_TOKEN_RE.sub(q, url)
+
+
+def _rewrite_m3u8_for_quality(
+    m3u8_text: str,
+    base_dir: str,
+    target_quality: str,
+    rewrite_quality: bool = True,
+) -> str:
+    out: list[str] = []
+    for raw_line in m3u8_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("#"):
+            out.append(line)
+            continue
+        full_url = normalize_url(line, base_dir)
+        if rewrite_quality:
+            full_url = rewrite_quality_in_url(full_url, target_quality)
+        out.append(full_url)
+    return "\n".join(out) + "\n"
 
 
 def fetch_text(url: str, timeout: tuple[float, float] = HTTP_TIMEOUT) -> str:
@@ -240,12 +326,162 @@ def fetch_text(url: str, timeout: tuple[float, float] = HTTP_TIMEOUT) -> str:
     return resp.text
 
 
+def _fetch_single_ercdn_candidate(
+    channel: str,
+    candidate_quality: str,
+) -> tuple[str, str, str] | None:
+    era_base_dir = get_era_base_dir(channel)
+    era_name = get_era_name(channel)
+    if not era_base_dir or not era_name:
+        return None
+    target_ercdn_url = f"{era_base_dir}{era_name}_{candidate_quality}.m3u8"
+    try:
+        resp = SESSION.get(target_ercdn_url, timeout=ERA_PROBE_TIMEOUT)
+        resp.raise_for_status()
+        text = resp.text
+        if "#EXTM3U" not in text or "#EXTINF:" not in text:
+            return None
+        return (candidate_quality, target_ercdn_url, text)
+    except Exception:
+        return None
+
+
+def _probe_ercdn_parallel(channel: str) -> tuple[str, str, str] | None:
+    ch = resolve_channel(channel)
+    order = get_era_probe_order(ch)
+    workers = min(ERA_PROBE_MAX_WORKERS, max(1, len(order)))
+    executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=f"ercdn-{ch}")
+    try:
+        future_to_q = {
+            executor.submit(_fetch_single_ercdn_candidate, ch, q): (idx, q)
+            for idx, q in enumerate(order)
+        }
+        best_result: tuple[int, str, str, str] | None = None
+        for fut in as_completed(future_to_q):
+            idx, q = future_to_q[fut]
+            try:
+                res = fut.result()
+            except Exception:
+                res = None
+            if res is not None:
+                cand_q, cand_url, cand_text = res
+                if best_result is None or idx < best_result[0]:
+                    best_result = (idx, cand_q, cand_url, cand_text)
+                # İlk başarılı yanıtı bekleyip diğerlerini iptal etmeye çalış
+                if idx == 0:
+                    break
+        if best_result is None:
+            return None
+        return (best_result[1], best_result[2], best_result[3])
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+
+def get_ercdn_variant_for_quality(
+    channel: str,
+    requested_quality: str,
+) -> tuple[str, str] | None:
+    """showtv dışındaki kanallar için paralel ERCdn taramasıyla en hızlı çalışan varyantı döner."""
+    ch = resolve_channel(channel)
+    if ch == "showtv":
+        return None
+    era_base_dir = get_era_base_dir(ch)
+    if not era_base_dir:
+        return None
+
+    now = time.monotonic()
+    stale: tuple[str, str, str] | None = None
+    with STATE_LOCK:
+        cached = ERA_PROBE_CACHE.get(ch)
+        if cached is not None:
+            exp, stored_at, found_q, raw_text = cached
+            if now < exp:
+                rewritten = _rewrite_m3u8_for_quality(raw_text, era_base_dir, requested_quality, True)
+                return rewritten, f"ercdn_probe_cache:{found_q}"
+            if (now - stored_at) <= ERA_PROBE_STALE_SEC:
+                stale = (found_q, era_base_dir, raw_text)
+        neg_until = ERA_PROBE_NEG_UNTIL.get(ch, 0.0)
+        already_running = ch in ERA_PROBE_IN_FLIGHT
+        if stale is None and now < neg_until:
+            return None
+        if not already_running:
+            ERA_PROBE_IN_FLIGHT.add(ch)
+
+    def _run_probe() -> tuple[str, str, str] | None:
+        try:
+            probed = _probe_ercdn_parallel(ch)
+            t = time.monotonic()
+            if probed is not None:
+                found_q, found_url, raw_text = probed
+                with STATE_LOCK:
+                    ERA_PROBE_CACHE[ch] = (t + ERA_PROBE_TTL_SEC, t, found_q, raw_text)
+                    ERA_PROBE_NEG_UNTIL.pop(ch, None)
+                return (found_q, found_url, raw_text)
+            with STATE_LOCK:
+                ERA_PROBE_NEG_UNTIL[ch] = t + ERA_PROBE_NEG_COOLDOWN_SEC
+            return None
+        finally:
+            with STATE_LOCK:
+                ERA_PROBE_IN_FLIGHT.discard(ch)
+
+    if stale is not None:
+        if not already_running:
+            TS_EXECUTOR.submit(_run_probe)
+        found_q, _, raw_text = stale
+        rewritten = _rewrite_m3u8_for_quality(raw_text, era_base_dir, requested_quality, True)
+        return rewritten, f"ercdn_probe_stale:{found_q}"
+
+    if already_running:
+        return None
+
+    probed = _run_probe()
+    if probed is None:
+        return None
+    found_q, _, raw_text = probed
+    rewritten = _rewrite_m3u8_for_quality(raw_text, era_base_dir, requested_quality, True)
+    return rewritten, f"ercdn_probe_live:{found_q}"
+
+
+def _get_external_quality_m3u8(channel: str, quality: str, source_url: str) -> str:
+    ch = resolve_channel(channel)
+    key = (ch, quality)
+    now = time.monotonic()
+    stale: str | None = None
+
+    with STATE_LOCK:
+        cached = EXTERNAL_QUALITY_CACHE.get(key)
+        if cached is not None:
+            exp, stored_at, text = cached
+            if now < exp:
+                return text
+            if (now - stored_at) <= EXTERNAL_QUALITY_STALE_SEC:
+                stale = text
+
+    def _refresh() -> str:
+        resp = SESSION.get(source_url, timeout=EXTERNAL_QUALITY_TIMEOUT)
+        resp.raise_for_status()
+        text = resp.text
+        if "#EXTM3U" not in text:
+            raise ValueError("Geçersiz dış M3U8 içeriği")
+        base_dir = source_url.rsplit("/", 1)[0] + "/"
+        normalized = _rewrite_m3u8_for_quality(text, base_dir, quality, rewrite_quality=False)
+        t = time.monotonic()
+        with STATE_LOCK:
+            EXTERNAL_QUALITY_CACHE[key] = (t + EXTERNAL_QUALITY_TTL_SEC, t, normalized)
+        return normalized
+
+    if stale is not None:
+        TS_EXECUTOR.submit(_refresh)
+        return stale
+    return _refresh()
+
+
 def _stable_1080p_url_from_channel(channel: str) -> str:
     ch = resolve_channel(channel)
     master_url = str(CHANNELS[ch]["master_url"])
     base, _, qs = master_url.partition("?")
     if base.endswith(".m3u8"):
-        base = base[:-5] + "_720p.m3u8"
+        base = base[:-5] + "_1080p.m3u8"
     return f"{base}?{qs}" if qs else base
 
 
@@ -292,7 +528,6 @@ def _record_raw_crea_flags(channel: str, quality: str, raw_m3u8: str, is_fresh_s
 
 
 def fetch_stable_1080p_crea_status(channel: str, force: bool = True) -> dict[str, object]:
-    """CHANNELS sözlüğündeki 1080p m3u8'i cache kullanmadan doğrudan çekip CREA durumunu döner."""
     ch = resolve_channel(channel)
     url = _stable_1080p_url_from_channel(ch)
     try:
@@ -363,11 +598,11 @@ def _apply_1080p_manifest_timestamp(channel: str, raw_m3u8: str) -> int:
 
         if has_crea:
             if content_hash != prev_hash or prev_current_ms == 0:
-                new_ms = (base_ms + ONE_SEC_MS) if base_ms > 0 else ONE_SEC_MS
+                new_ms = (base_ms + SLOT_MS) if base_ms > 0 else SLOT_MS
             else:
-                new_ms = prev_current_ms + ONE_SEC_MS
+                new_ms = prev_current_ms + SLOT_MS
             if extracted_ms and (new_ms - extracted_ms) > MAX_TS_DRIFT_MS:
-                new_ms = extracted_ms + ONE_SEC_MS
+                new_ms = extracted_ms + SLOT_MS
         else:
             new_ms = base_ms if base_ms > 0 else prev_current_ms
 
@@ -406,7 +641,7 @@ def check_crea_status(channel: str, quality: str = "1080", force_fetch: bool = F
             if now_mono < expires_at and "#EXTINF:" in val:
                 raw_m3u8 = val
         st = LAST_1080P_TS_STATE.get(ch)
-        fallback_ms = int(st["current_ms"]) if st is not None else (int(time.time() * 1000) // ONE_SEC_MS) * ONE_SEC_MS
+        fallback_ms = int(st["current_ms"]) if st is not None else (int(time.time() * 1000) // SLOT_MS) * SLOT_MS
 
     if not raw_m3u8:
         if force_fetch:
@@ -452,11 +687,11 @@ def check_crea_status(channel: str, quality: str = "1080", force_fetch: bool = F
 
         if has_crea:
             if content_hash != prev_hash or prev_current_ms == 0:
-                new_ms = (base_ms + ONE_SEC_MS) if base_ms > 0 else ONE_SEC_MS
+                new_ms = (base_ms + SLOT_MS) if base_ms > 0 else SLOT_MS
             else:
-                new_ms = prev_current_ms + ONE_SEC_MS
+                new_ms = prev_current_ms + SLOT_MS
             if extracted_ms and (new_ms - extracted_ms) > MAX_TS_DRIFT_MS:
-                new_ms = extracted_ms + ONE_SEC_MS
+                new_ms = extracted_ms + SLOT_MS
         else:
             new_ms = base_ms if base_ms > 0 else prev_current_ms
 
@@ -584,7 +819,6 @@ def _collect_missing_era_epochs(
     emitted_era_epochs: set[int],
     max_slots: int = MAX_MISSING_ERA_FILL_SLOTS,
 ) -> list[int]:
-    """prev_era_ms ile target_era_ms arasındaki eksik 10s ERA slotlarını üretir."""
     if prev_era_ms is None or prev_era_ms <= 0 or target_era_ms <= prev_era_ms:
         return []
     gap_ms = target_era_ms - prev_era_ms
@@ -670,7 +904,7 @@ def get_channel_timestamp_nonblocking(channel: str) -> int:
         if st is not None:
             return int(st["current_ms"])  # type: ignore[arg-type]
 
-    return (int(time.time() * 1000) // ONE_SEC_MS) * ONE_SEC_MS
+    return (int(time.time() * 1000) // SLOT_MS) * SLOT_MS
 
 
 def _continuous_1080p_ts_loop() -> None:
@@ -1122,6 +1356,7 @@ def splice_variant_with_era(
 ) -> str:
     ch = resolve_channel(channel)
     slot_shift = get_era_slot_shift(ch)
+    skip_colliding_exit = get_era_skip_colliding_exit(ch)
     src_lines = [ln.strip() for ln in source_m3u8.splitlines() if ln.strip()]
 
     _record_raw_crea_flags(ch, quality, source_m3u8, is_fresh_source=is_fresh_source)
@@ -1287,28 +1522,35 @@ def splice_variant_with_era(
                 era_pdt_indices = []
                 era_block_epochs = []
 
-                base_ts_ms = seg_unix_by_ms if seg_unix_by_ms > 0 else raw_era_ms
-                extra_slot = 1 if (last_normal_dur is not None and last_normal_dur == SLOT_SECONDS) else 0
-                next_era_ms = max(0, ((base_ts_ms // SLOT_MS) + slot_shift + extra_slot) * SLOT_MS)
+                if raw_era_ms > 0:
+                    aligned_raw_ms = (raw_era_ms // SLOT_MS) * SLOT_MS
+                    next_era_ms = ((aligned_raw_ms // SLOT_MS) + slot_shift) * SLOT_MS
+                else:
+                    base_ts_ms = seg_unix_by_ms if seg_unix_by_ms > 0 else 0
+                    extra_slot = 1 if (last_normal_dur is not None and last_normal_dur == SLOT_SECONDS) else 0
+                    next_era_ms = max(0, ((base_ts_ms // SLOT_MS) + slot_shift + extra_slot) * SLOT_MS)
+
                 if next_era_ms in emitted_era_epochs:
                     next_era_ms = max(emitted_era_epochs) + SLOT_MS
                 effective_dur = SLOT_SECONDS if is_crea else dur
             else:
                 effective_dur = SLOT_SECONDS if is_crea else dur
-                expected_ms = (last_era_ms or raw_era_ms) + (ONE_SEC_MS if is_crea else SLOT_MS)
-                if raw_era_ms > expected_ms:
-                    jump_slots = (raw_era_ms - last_era_ms) // SLOT_MS if last_era_ms is not None else 0
-                    if 1 <= jump_slots <= MAX_JUMP_FILL_SLOTS and last_era_ms is not None and not is_crea:
+                expected_ms = (last_era_ms or raw_era_ms) + SLOT_MS
+                aligned_raw_ms = (raw_era_ms // SLOT_MS) * SLOT_MS if raw_era_ms > 0 else expected_ms
+
+                if aligned_raw_ms > expected_ms:
+                    jump_slots = (aligned_raw_ms - last_era_ms) // SLOT_MS if last_era_ms is not None else 0
+                    if 1 <= jump_slots <= MAX_JUMP_FILL_SLOTS and last_era_ms is not None:
                         cur_fill = last_era_ms + SLOT_MS
-                        while cur_fill < raw_era_ms:
+                        while cur_fill < aligned_raw_ms:
                             if cur_fill not in emitted_era_epochs:
                                 fill_epochs.append(cur_fill)
                             cur_fill += SLOT_MS
-                        next_era_ms = raw_era_ms
+                        next_era_ms = aligned_raw_ms
                     else:
                         next_era_ms = expected_ms
                 else:
-                    next_era_ms = expected_ms if is_crea else max(raw_era_ms, expected_ms)
+                    next_era_ms = expected_ms
 
             if (
                 not in_era_block
@@ -1369,11 +1611,10 @@ def splice_variant_with_era(
                         emitted_era_epochs=emitted_era_epochs,
                     )
                     last_era_ms = partial_epoch_ms
-                    step_ms = ONE_SEC_MS if is_crea else SLOT_MS
                     if next_era_ms <= partial_epoch_ms or (next_era_ms - partial_epoch_ms) > SLOT_MS:
-                        next_era_ms = partial_epoch_ms + step_ms
+                        next_era_ms = partial_epoch_ms + SLOT_MS
 
-            if not is_crea and not fill_epochs and last_era_ms is not None and next_era_ms > last_era_ms + SLOT_MS:
+            if not fill_epochs and last_era_ms is not None and next_era_ms > last_era_ms + SLOT_MS:
                 fill_epochs = _collect_missing_era_epochs(
                     prev_era_ms=last_era_ms,
                     target_era_ms=next_era_ms,
@@ -1468,7 +1709,7 @@ def splice_variant_with_era(
 
             should_skip_exit = skip_bad_exit and not force_exit_from_era and (
                 (SKIP_BACKWARD_EXIT_SEGMENTS and out_of_order)
-                or (SKIP_COLLIDING_EXIT_SEGMENTS and has_collision)
+                or (skip_colliding_exit and has_collision)
             )
 
             if should_skip_exit:
@@ -1636,6 +1877,11 @@ def variant_legacy(quality: str):
     return variant_channel("haberturktv", quality, "haberturktv")
 
 
+@app.route("/showtv/<quality>.m3u8", methods=["GET", "POST"])
+def showtv_short_variant(quality: str):
+    return variant_channel("showtv", quality, "showtv")
+
+
 @app.route("/<channel>/<ch_name>_<quality>.m3u8", methods=["GET", "POST"])
 def variant_channel(channel: str, quality: str, ch_name: str | None = None):
     if channel not in CHANNELS or quality not in QUALITY_MAP:
@@ -1654,20 +1900,82 @@ def variant_channel(channel: str, quality: str, ch_name: str | None = None):
         _record_raw_crea_flags(channel, quality, source_m3u8, is_fresh_source=True)
         if quality == "1080p":
             _apply_1080p_manifest_timestamp(channel, source_m3u8)
-    else:
+        rendered = splice_variant_with_era(
+            channel=channel,
+            quality=quality,
+            source_m3u8=source_m3u8,
+            source_base_url=variant_base_url,
+            max_segments=max_segments,
+            use_302_routes=use_302,
+            skip_bad_exit=skip_bad_exit,
+            is_fresh_source=True,
+        )
+        return Response(
+            rendered,
+            mimetype="application/vnd.apple.mpegurl",
+            headers={"Cache-Control": "no-store", "X-Upstream-Source": "post"},
+        )
+
+    # 1) showtv için kalite bazlı dış kaynak override (örn. 720p -> euromediacenter)
+    override_url = get_quality_override_url(channel, quality)
+    if override_url:
         try:
-            source_m3u8, variant_url = _get_variant_cached_swr(channel, quality)
-            variant_base_url = variant_url.rsplit("/", 1)[0] + "/"
-        except Exception as exc:
-            with STATE_LOCK:
-                last_rendered = VARIANT_LAST_RENDERED.get((channel, quality))
-            if last_rendered and any(not ln.startswith("#") for ln in last_rendered.splitlines()):
-                return Response(
-                    last_rendered,
-                    mimetype="application/vnd.apple.mpegurl",
-                    headers={"Cache-Control": "no-store", "X-Fallback-Rendered": "1"},
+            ext_m3u8 = _get_external_quality_m3u8(channel, quality, override_url)
+            if use_302:
+                ext_m3u8 = splice_variant_with_era(
+                    channel=channel,
+                    quality=quality,
+                    source_m3u8=ext_m3u8,
+                    source_base_url=override_url.rsplit("/", 1)[0] + "/",
+                    max_segments=max_segments,
+                    use_302_routes=True,
+                    skip_bad_exit=skip_bad_exit,
+                    is_fresh_source=True,
                 )
-            return Response(f"#EXTM3U\n#EXT-X-ERROR: {exc}\n", status=502)
+            return Response(
+                ext_m3u8,
+                mimetype="application/vnd.apple.mpegurl",
+                headers={"Cache-Control": "no-store", "X-Upstream-Source": "override_external"},
+            )
+        except Exception as exc:
+            logger.warning("Override kaynak başarısız (%s %s): %s", channel, quality, exc)
+
+    # 2) showtv dışındaki kanallar için paralel ERCdn taraması (360p, 480p, 720p, 1080p; bloomberght 360/480/720)
+    if channel != "showtv":
+        ercdn_res = get_ercdn_variant_for_quality(channel, quality)
+        if ercdn_res is not None:
+            ercdn_m3u8, ercdn_tag = ercdn_res
+            if use_302:
+                ercdn_m3u8 = splice_variant_with_era(
+                    channel=channel,
+                    quality=quality,
+                    source_m3u8=ercdn_m3u8,
+                    source_base_url=get_era_base_dir(channel),
+                    max_segments=max_segments,
+                    use_302_routes=True,
+                    skip_bad_exit=skip_bad_exit,
+                    is_fresh_source=True,
+                )
+            return Response(
+                ercdn_m3u8,
+                mimetype="application/vnd.apple.mpegurl",
+                headers={"Cache-Control": "no-store", "X-Upstream-Source": ercdn_tag},
+            )
+
+    # 3) Tekil ERCdn isteği başarısızsa / timeout olursa daioncdn + CREA anında ERA splice fallback
+    try:
+        source_m3u8, variant_url = _get_variant_cached_swr(channel, quality)
+        variant_base_url = variant_url.rsplit("/", 1)[0] + "/"
+    except Exception as exc:
+        with STATE_LOCK:
+            last_rendered = VARIANT_LAST_RENDERED.get((channel, quality))
+        if last_rendered and any(not ln.startswith("#") for ln in last_rendered.splitlines()):
+            return Response(
+                last_rendered,
+                mimetype="application/vnd.apple.mpegurl",
+                headers={"Cache-Control": "no-store", "X-Fallback-Rendered": "1"},
+            )
+        return Response(f"#EXTM3U\n#EXT-X-ERROR: {exc}\n", status=502)
 
     rendered = splice_variant_with_era(
         channel=channel,
@@ -1682,7 +1990,7 @@ def variant_channel(channel: str, quality: str, ch_name: str | None = None):
     return Response(
         rendered,
         mimetype="application/vnd.apple.mpegurl",
-        headers={"Cache-Control": "no-store"},
+        headers={"Cache-Control": "no-store", "X-Upstream-Source": "daion_era_splice"},
     )
 
 
