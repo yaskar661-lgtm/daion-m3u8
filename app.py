@@ -167,6 +167,7 @@ SEQ_URL_MAP: OrderedDict[tuple[str, str, int], str] = OrderedDict()
 # Kanal bazlı 1080p son timestamp durumu:
 # channel -> {"hash": str, "last_extracted_ms": int, "current_ms": int, "last_url": str}
 LAST_1080P_TS_STATE: dict[str, dict[str, object]] = {}
+CREA_STATE: dict[str, dict[str, object]] = {}
 TS_POLL_THREAD_STARTED = False
 TS_EXECUTOR = ThreadPoolExecutor(max_workers=6, thread_name_prefix="ts-poller")
 
@@ -252,44 +253,130 @@ def extract_last_ts_between_dash_and_ts(m3u8_text: str) -> tuple[int | None, str
     return ms_val, last_seg_line
 
 
+def _manifest_has_crea_or_era(channel: str, m3u8_text: str) -> tuple[bool, str]:
+    ch = resolve_channel(channel)
+    matched_url = ""
+    for line in m3u8_text.splitlines():
+        s = line.strip()
+        if s and not s.startswith("#"):
+            lowered = s.lower()
+            if "crea" in lowered or is_era_url(ch, s):
+                matched_url = s
+    return (bool(matched_url), matched_url)
+
+
 def _apply_1080p_manifest_timestamp(channel: str, raw_m3u8: str) -> int:
     ch = resolve_channel(channel)
+    extracted_ms, last_url = extract_last_ts_between_dash_and_ts(raw_m3u8)
+    content_hash = hashlib.sha1(raw_m3u8.encode("utf-8", errors="ignore")).hexdigest()
+    has_crea, matched_url = _manifest_has_crea_or_era(ch, raw_m3u8)
+
+    with STATE_LOCK:
+        st = LAST_1080P_TS_STATE.get(ch)
+        prev_current_ms = int(st["current_ms"]) if st is not None else 0  # type: ignore[arg-type]
+        prev_hash = str(st["hash"]) if st is not None else ""
+        base_ms = max(prev_current_ms, extracted_ms or 0)
+
+        if has_crea:
+            if content_hash != prev_hash or prev_current_ms == 0:
+                new_ms = (base_ms + ONE_SEC_MS) if base_ms > 0 else ONE_SEC_MS
+            else:
+                new_ms = prev_current_ms + ONE_SEC_MS
+            if extracted_ms and (new_ms - extracted_ms) > MAX_TS_DRIFT_MS:
+                new_ms = extracted_ms + ONE_SEC_MS
+        else:
+            new_ms = base_ms if base_ms > 0 else prev_current_ms
+
+        if extracted_ms is None and st is None:
+            return 0
+
+        LAST_1080P_TS_STATE[ch] = {
+            "hash": content_hash,
+            "last_extracted_ms": extracted_ms or (int(st["last_extracted_ms"]) if st is not None else 0),  # type: ignore[arg-type]
+            "current_ms": new_ms,
+            "last_url": last_url or (str(st["last_url"]) if st is not None else ""),
+        }
+        CREA_STATE[ch] = {
+            "channel": ch,
+            "quality": "1080p",
+            "crea": has_crea,
+            "matched_url": matched_url,
+            "timestamp_ms": new_ms,
+            "extracted_ms": extracted_ms or 0,
+            "source": "manifest",
+        }
+        return new_ms
+
+
+def check_crea_status(channel: str, quality: str = "1080", force_fetch: bool = False) -> dict[str, object]:
+    ch = resolve_channel(channel)
+    q_norm = "1080p" if quality in ("1080", "1080p") else (quality if quality in QUALITY_MAP else "1080p")
+    now_mono = time.monotonic()
+
+    raw_m3u8 = ""
+    with STATE_LOCK:
+        cached = VARIANT_CACHE.get((ch, q_norm))
+        if cached is not None and not force_fetch:
+            expires_at, _, val = cached
+            if now_mono < expires_at and "#EXTINF:" in val:
+                raw_m3u8 = val
+
+    if not raw_m3u8:
+        try:
+            raw_m3u8, variant_url = _get_variant_cached_swr(ch, q_norm)
+            if variant_url:
+                with STATE_LOCK:
+                    VARIANT_LAST_GOOD_URL[(ch, q_norm)] = variant_url
+        except Exception:
+            with STATE_LOCK:
+                st = LAST_1080P_TS_STATE.get(ch)
+                prev_crea = CREA_STATE.get(ch, {})
+                return {
+                    "channel": ch,
+                    "quality": q_norm,
+                    "crea": bool(prev_crea.get("crea", False)),
+                    "matched_url": str(prev_crea.get("matched_url", "")),
+                    "timestamp_ms": int(st["current_ms"]) if st else 0,  # type: ignore[arg-type]
+                    "source": "fallback",
+                }
+
+    has_crea, matched_url = _manifest_has_crea_or_era(ch, raw_m3u8)
     extracted_ms, last_url = extract_last_ts_between_dash_and_ts(raw_m3u8)
     content_hash = hashlib.sha1(raw_m3u8.encode("utf-8", errors="ignore")).hexdigest()
 
     with STATE_LOCK:
         st = LAST_1080P_TS_STATE.get(ch)
-        if extracted_ms is None:
-            return int(st["current_ms"]) if st is not None else 0  # type: ignore[arg-type]
+        prev_current_ms = int(st["current_ms"]) if st else 0  # type: ignore[arg-type]
+        prev_hash = str(st["hash"]) if st else ""
+        base_ms = max(prev_current_ms, extracted_ms or 0)
 
-        if st is None:
-            LAST_1080P_TS_STATE[ch] = {
-                "hash": content_hash,
-                "last_extracted_ms": extracted_ms,
-                "current_ms": extracted_ms,
-                "last_url": last_url,
-            }
-            return extracted_ms
-
-        prev_hash = str(st["hash"])
-        prev_current_ms = int(st["current_ms"])  # type: ignore[arg-type]
-
-        if content_hash != prev_hash:
-            candidate_ms = max(prev_current_ms, extracted_ms) + ONE_SEC_MS
-            if candidate_ms - extracted_ms > MAX_TS_DRIFT_MS:
-                current_ms = extracted_ms + ONE_SEC_MS
+        if has_crea:
+            if content_hash != prev_hash or prev_current_ms == 0:
+                new_ms = (base_ms + ONE_SEC_MS) if base_ms > 0 else ONE_SEC_MS
             else:
-                current_ms = candidate_ms
+                new_ms = prev_current_ms + ONE_SEC_MS
+            if extracted_ms and (new_ms - extracted_ms) > MAX_TS_DRIFT_MS:
+                new_ms = extracted_ms + ONE_SEC_MS
         else:
-            current_ms = prev_current_ms
+            new_ms = base_ms if base_ms > 0 else prev_current_ms
 
         LAST_1080P_TS_STATE[ch] = {
             "hash": content_hash,
-            "last_extracted_ms": extracted_ms,
-            "current_ms": current_ms,
-            "last_url": last_url,
+            "last_extracted_ms": extracted_ms or (int(st["last_extracted_ms"]) if st else 0),  # type: ignore[arg-type]
+            "current_ms": new_ms,
+            "last_url": last_url or (str(st["last_url"]) if st else ""),
         }
-        return current_ms
+        info: dict[str, object] = {
+            "channel": ch,
+            "quality": q_norm,
+            "crea": has_crea,
+            "matched_url": matched_url,
+            "timestamp_ms": new_ms,
+            "extracted_ms": extracted_ms or 0,
+            "source": "cache_or_swr",
+        }
+        CREA_STATE[ch] = info
+        return info
 
 
 def _fallback_1080p_url(channel: str) -> str:
@@ -362,7 +449,6 @@ def get_channel_timestamp_nonblocking(channel: str) -> int:
         if st is not None:
             return int(st["current_ms"])  # type: ignore[arg-type]
 
-    # İlk açılışta henüz hiç veri yoksa tek seferlik çok kısa seed beklemesi
     trigger_channel_ts_refresh_async(ch, force=True)
     deadline = time.monotonic() + 0.25
     while time.monotonic() < deadline:
@@ -1115,15 +1201,37 @@ def splice_variant_with_era(
     return "\n".join(out) + "\n"
 
 
+@app.route("/crea-status")
+def crea_status_route():
+    raw_ch = request.args.get("ch", "haberturktv")
+    if raw_ch not in CHANNELS:
+        abort(404)
+    quality = request.args.get("quality", "1080").strip()
+    force_fetch = request.args.get("refresh") == "1"
+    data = check_crea_status(raw_ch, quality=quality, force_fetch=force_fetch)
+    return jsonify(data)
+
+
 @app.route("/<channel>/timestamp.txt")
 def channel_timestamp_txt(channel: str):
     if channel not in CHANNELS:
         abort(404)
-    ts_ms = get_channel_timestamp_nonblocking(channel)
+    ensure_continuous_ts_thread()
+
+    status = check_crea_status(channel, quality="1080", force_fetch=False)
+    ts_ms = int(status["timestamp_ms"])  # type: ignore[arg-type]
+
+    if status.get("crea"):
+        trigger_channel_ts_refresh_async(channel, force=False)
+
     return Response(
         f"{ts_ms}\n",
         mimetype="text/plain; charset=utf-8",
-        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        headers={
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "X-Crea-Active": "1" if status.get("crea") else "0",
+        },
     )
 
 
@@ -1149,6 +1257,7 @@ def health():
             status="ok",
             channels=list(CHANNELS.keys()),
             channel_timestamps_ms=ts_map,
+            crea_state=CREA_STATE,
             in_flight_ts=list(CHANNEL_IN_FLIGHT),
             era_bases={k: get_era_base(k) for k in CHANNELS},
             variants_cached=[f"{k[0]}:{k[1]}" for k in VARIANT_CACHE.keys()],
