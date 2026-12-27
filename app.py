@@ -93,7 +93,7 @@ CHANNELS: dict[str, dict[str, object]] = {
 MAX_SEGMENTS = 0
 MASTER_TTL_SEC = 10.0
 VARIANT_TTL_SEC = 1.5
-STABLE_1080P_TTL_SEC = 1.2
+STABLE_1080P_TTL_SEC = 1.0
 STALE_MAX_SEC = 300.0
 NEG_COOLDOWN_SEC = 3.0
 MIN_SECONDS = Decimal("0")
@@ -283,16 +283,18 @@ def _record_raw_crea_flags(channel: str, quality: str, raw_m3u8: str, is_fresh_s
             }
             VARIANT_RAW_CREA_MAP[key] = info
             return dict(info)
-        # Önceden _era.ts'e yazılmış cache gelirse eski trusted_raw CREA bilgisini koru
-        if prev.get("trusted_raw") and prev.get("has_any_crea") and not parsed["has_any_crea"]:
-            merged = dict(prev)
-            merged["seg_count"] = parsed["seg_count"]
-            return merged
-        return dict(prev)
+        # Cache'ten gelen çıktıda crea yoksa güncel durumu koru; eski CREA'yı yapıştırma
+        merged = {
+            **parsed,
+            "updated_at": prev.get("updated_at", time.monotonic()),
+            "trusted_raw": False,
+        }
+        VARIANT_RAW_CREA_MAP[key] = merged
+        return dict(merged)
 
 
 def fetch_stable_1080p_crea_status(channel: str, force: bool = False) -> dict[str, object]:
-    """CHANNELS sözlüğündeki stabil 1080p m3u8'i çekip orijinal CREA durumunu döner."""
+    """CHANNELS sözlüğündeki stabil 1080p m3u8'i çekip gerçek CREA durumunu döner."""
     ch = resolve_channel(channel)
     now = time.monotonic()
     with STATE_LOCK:
@@ -322,17 +324,16 @@ def fetch_stable_1080p_crea_status(channel: str, force: bool = False) -> dict[st
             prev = STABLE_1080P_CREA_CACHE.get(ch)
             if prev is not None:
                 return dict(prev)
-            raw_map = VARIANT_RAW_CREA_MAP.get((ch, "1080p"), {})
             return {
                 "channel": ch,
                 "url": url,
                 "ok": False,
-                "has_any_crea": bool(raw_map.get("has_any_crea", False)),
-                "tail_has_crea": bool(raw_map.get("tail_has_crea", False)),
-                "tail_no_crea": bool(raw_map.get("tail_no_crea", False)),
-                "crea_count": int(raw_map.get("crea_count", 0)),
-                "seg_count": int(raw_map.get("seg_count", 0)),
-                "last_url": str(raw_map.get("last_url", "")),
+                "has_any_crea": False,
+                "tail_has_crea": False,
+                "tail_no_crea": True,
+                "crea_count": 0,
+                "seg_count": 0,
+                "last_url": "",
             }
 
 
@@ -354,15 +355,12 @@ def extract_last_ts_between_dash_and_ts(m3u8_text: str) -> tuple[int | None, str
     return ms_val, last_seg_line
 
 
-def _manifest_has_crea_or_era(channel: str, m3u8_text: str) -> tuple[bool, str]:
-    ch = resolve_channel(channel)
+def _manifest_has_crea_only(m3u8_text: str) -> tuple[bool, str]:
     matched_url = ""
     for line in m3u8_text.splitlines():
         s = line.strip()
-        if s and not s.startswith("#"):
-            lowered = s.lower()
-            if "crea" in lowered or is_era_url(ch, s):
-                matched_url = s
+        if s and not s.startswith("#") and is_crea_url(s):
+            matched_url = s
     return (bool(matched_url), matched_url)
 
 
@@ -370,7 +368,7 @@ def _apply_1080p_manifest_timestamp(channel: str, raw_m3u8: str) -> int:
     ch = resolve_channel(channel)
     extracted_ms, last_url = extract_last_ts_between_dash_and_ts(raw_m3u8)
     content_hash = hashlib.sha1(raw_m3u8.encode("utf-8", errors="ignore")).hexdigest()
-    has_crea, matched_url = _manifest_has_crea_or_era(ch, raw_m3u8)
+    has_crea, matched_url = _manifest_has_crea_only(raw_m3u8)
     _record_raw_crea_flags(ch, "1080p", raw_m3u8, is_fresh_source=True)
 
     with STATE_LOCK:
@@ -424,7 +422,6 @@ def check_crea_status(channel: str, quality: str = "1080", force_fetch: bool = F
             if now_mono < expires_at and "#EXTINF:" in val:
                 raw_m3u8 = val
         st = LAST_1080P_TS_STATE.get(ch)
-        prev_crea = CREA_STATE.get(ch, {})
         fallback_ms = int(st["current_ms"]) if st is not None else (int(time.time() * 1000) // ONE_SEC_MS) * ONE_SEC_MS
 
     if not raw_m3u8:
@@ -435,29 +432,31 @@ def check_crea_status(channel: str, quality: str = "1080", force_fetch: bool = F
                     with STATE_LOCK:
                         VARIANT_LAST_GOOD_URL[(ch, q_norm)] = variant_url
             except Exception:
+                has_crea_fb = bool(stable_1080p.get("has_any_crea", False)) if stable_1080p.get("ok") else False
                 return {
                     "channel": ch,
                     "quality": q_norm,
-                    "crea": bool(stable_1080p.get("has_any_crea", prev_crea.get("crea", False))),
-                    "matched_url": str(stable_1080p.get("last_url", prev_crea.get("matched_url", ""))),
+                    "crea": has_crea_fb,
+                    "matched_url": str(stable_1080p.get("last_url", "")),
                     "timestamp_ms": fallback_ms,
                     "stable_1080p": stable_1080p,
                     "source": "fallback",
                 }
         else:
             trigger_channel_ts_refresh_async(ch, force=False)
+            has_crea_seed = bool(stable_1080p.get("has_any_crea", False)) if stable_1080p.get("ok") else False
             return {
                 "channel": ch,
                 "quality": q_norm,
-                "crea": bool(stable_1080p.get("has_any_crea", prev_crea.get("crea", False))),
-                "matched_url": str(stable_1080p.get("last_url", prev_crea.get("matched_url", ""))),
+                "crea": has_crea_seed,
+                "matched_url": str(stable_1080p.get("last_url", "")),
                 "timestamp_ms": fallback_ms,
                 "stable_1080p": stable_1080p,
                 "source": "nonblocking_seed",
             }
 
-    has_crea_manifest, matched_url = _manifest_has_crea_or_era(ch, raw_m3u8)
-    has_crea = bool(stable_1080p.get("has_any_crea")) or has_crea_manifest
+    has_crea_manifest, matched_url = _manifest_has_crea_only(raw_m3u8)
+    has_crea = bool(stable_1080p.get("has_any_crea")) if stable_1080p.get("ok") else has_crea_manifest
     extracted_ms, last_url = extract_last_ts_between_dash_and_ts(raw_m3u8)
     content_hash = hashlib.sha1(raw_m3u8.encode("utf-8", errors="ignore")).hexdigest()
 
@@ -587,7 +586,6 @@ def _tail_has_no_crea(
     stable_1080p_crea: bool | None = None,
     window: int = TAIL_NO_CREA_WINDOW,
 ) -> bool:
-    """Stabil 1080p kaynağında CREA yoksa veya kuyrukta CREA bulunmuyorsa True döner."""
     if stable_1080p_crea is False:
         return True
     tail = items[idx : idx + max(1, window)]
@@ -619,9 +617,18 @@ def _refresh_channel_ts_worker(ch: str) -> None:
 
         raw_m3u8 = fetch_text(variant_url, timeout=POLL_HTTP_TIMEOUT)
         ts = time.monotonic()
+        parsed_crea = _parse_raw_crea_flags(raw_m3u8)
         with STATE_LOCK:
             VARIANT_CACHE[(ch, "1080p")] = (ts + VARIANT_TTL_SEC, ts, raw_m3u8)
             VARIANT_LAST_GOOD_URL[(ch, "1080p")] = variant_url
+            STABLE_1080P_CREA_CACHE[ch] = {
+                "channel": ch,
+                "url": variant_url,
+                "ok": True,
+                "expires_at": ts + STABLE_1080P_TTL_SEC,
+                "extracted_ms": extract_last_ts_between_dash_and_ts(raw_m3u8)[0] or 0,
+                **parsed_crea,
+            }
             NEG_CACHE.pop(f"var:{ch}:1080p", None)
         _apply_1080p_manifest_timestamp(ch, raw_m3u8)
     except Exception:
@@ -1119,10 +1126,11 @@ def splice_variant_with_era(
 
     raw_crea_info = _record_raw_crea_flags(ch, quality, source_m3u8, is_fresh_source=is_fresh_source)
     stable_1080p = fetch_stable_1080p_crea_status(ch, force=False)
-    stable_1080p_crea: bool | None = (
+    has_source_crea = any(is_crea_url(ln) for ln in src_lines if ln and not ln.startswith("#"))
+    stable_1080p_crea: bool = (
         bool(stable_1080p.get("has_any_crea"))
         if stable_1080p.get("ok")
-        else (bool(raw_crea_info.get("has_any_crea")) if raw_crea_info.get("trusted_raw") else None)
+        else has_source_crea
     )
 
     header: list[str] = []
@@ -1164,6 +1172,35 @@ def splice_variant_with_era(
         if last_rendered:
             return last_rendered
 
+    # CREA yoksa ERA segmenti üretme; daion kaynağının kendi süre ve PDT akışını koru
+    if not stable_1080p_crea and not has_source_crea:
+        _reset_crea_break_budget(ch)
+        out_normal: list[str] = list(header)
+        first_pdt_ms = next((it[4] for it in items if it[4] is not None), int(time.time() * 1000))
+        cur_ms = first_pdt_ms
+        for prefix, raw_dur, desc, seg_url, pdt_ms in items:
+            dur = clamp_slot_duration(raw_dur)
+            for tag in prefix:
+                if not DISCONT_RE.match(tag) or tag not in out_normal[-1:]:
+                    out_normal.append(tag)
+            seg_start_ms = pdt_ms if pdt_ms is not None else cur_ms
+            out_normal.append(f"#EXT-X-PROGRAM-DATE-TIME:{format_ms_pdt(seg_start_ms)}")
+            out_normal.append(format_extinf(dur, desc))
+            out_normal.append(seg_url)
+            cur_ms = seg_start_ms + dur_to_ms(dur)
+        out_normal = collapse_adjacent_discontinuities(dedupe_consecutive_pdt(out_normal))
+        if max_segments > 0:
+            seg_positions = [i for i, ln in enumerate(out_normal) if not ln.startswith("#")]
+            if len(seg_positions) > max_segments:
+                cut_pos = seg_positions[-max_segments]
+                header_end = next((i for i, ln in enumerate(out_normal) if ln.startswith("#EXTINF:")), len(out_normal))
+                out_normal = dedupe_consecutive_pdt(out_normal[:header_end] + out_normal[cut_pos - 1 :])
+        rendered_normal = "\n".join(out_normal) + "\n"
+        if any(not ln.startswith("#") for ln in out_normal):
+            with STATE_LOCK:
+                VARIANT_LAST_RENDERED[(ch, quality)] = rendered_normal
+        return rendered_normal
+
     first_pdt_ms = next((it[4] for it in items if it[4] is not None), int(time.time() * 1000))
     seg_unix_by_ms = get_channel_timestamp_nonblocking(ch)
 
@@ -1199,28 +1236,24 @@ def splice_variant_with_era(
         raw_is_era = is_era_url(ch, seg_url)
         tail_no_crea = _tail_has_no_crea(items, idx, stable_1080p_crea=stable_1080p_crea)
 
-        with STATE_LOCK:
-            crea_live_active = bool(CREA_STATE.get(ch, {}).get("crea", False))
-        if stable_1080p_crea is not None:
-            crea_live_active = stable_1080p_crea
-
         force_exit_from_era = (
             in_era_block
             and raw_is_era
             and not raw_is_crea
             and (
-                (MIN_SECONDS < dur < SLOT_SECONDS and tail_no_crea)
+                (not stable_1080p_crea)
+                or (MIN_SECONDS < dur < SLOT_SECONDS and tail_no_crea)
                 or (
                     era_consecutive_count >= break_budget
                     and (
                         (MIN_SECONDS < dur < SLOT_SECONDS and era_consecutive_count >= 2)
-                        or (not crea_live_active and era_consecutive_count >= ERA_WINDOW_INITIAL_SLOTS)
+                        or (not stable_1080p_crea and era_consecutive_count >= ERA_WINDOW_INITIAL_SLOTS)
                     )
                 )
             )
         )
 
-        if (raw_is_crea or raw_is_era) and not force_exit_from_era:
+        if (raw_is_crea or (raw_is_era and stable_1080p_crea)) and not force_exit_from_era:
             if not in_era_block and raw_is_crea:
                 break_state = _ensure_crea_break_budget(ch, items[idx:], in_era_block=False)
                 break_budget = int(break_state.get("budget", ERA_WINDOW_INITIAL_SLOTS))
