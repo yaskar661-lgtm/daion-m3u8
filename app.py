@@ -1039,6 +1039,37 @@ def splice_variant_with_era(
             if need_entry_disc and (not out or not DISCONT_RE.match(out[-1])):
                 out.append("#EXT-X-DISCONTINUITY")
 
+            # Önceki normal segment 10 saniyeden kısaysa eksik kalan slotu ilk ERA segmentinden önce ekle
+            if (
+                not in_era_block
+                and last_normal_dur is not None
+                and MIN_SECONDS < last_normal_dur < SLOT_SECONDS
+            ):
+                partial_dur = SLOT_SECONDS - last_normal_dur
+                partial_epoch_ms = (
+                    (last_normal_ms // SLOT_MS) * SLOT_MS
+                    if last_normal_ms is not None
+                    else max(0, next_era_ms - SLOT_MS)
+                )
+                if partial_epoch_ms not in emitted_era_epochs:
+                    cur_ms = _append_era_segment(
+                        out=out,
+                        channel=ch,
+                        quality=quality,
+                        epoch_ms=partial_epoch_ms,
+                        dur=partial_dur,
+                        desc=desc,
+                        cur_ms=cur_ms,
+                        fallback_url=seg_url,
+                        era_extinf_indices=era_extinf_indices,
+                        era_url_indices=era_url_indices,
+                        era_pdt_indices=era_pdt_indices,
+                        era_block_epochs=era_block_epochs,
+                        emitted_era_epochs=emitted_era_epochs,
+                    )
+                    if next_era_ms <= partial_epoch_ms:
+                        next_era_ms = partial_epoch_ms + SLOT_MS
+
             for fill_ms in fill_epochs:
                 cur_ms = _append_era_segment(
                     out=out,
