@@ -102,6 +102,7 @@ ONE_SEC_MS = 1_000
 PLUS_1S_TOL_MS = 50
 MAX_SEQ_MAP = 4096
 MAX_JUMP_FILL_SLOTS = 16
+MAX_ERA_CONSECUTIVE_SLOTS = 6
 SHIFT_LAST_ERA_ON_COLLISION = False
 OVERWRITE_ERA_URL_ON_EXIT = False
 SKIP_BACKWARD_EXIT_SEGMENTS = True
@@ -956,6 +957,7 @@ def splice_variant_with_era(
     last_was_normal = False
     last_era_ms: int | None = None
     in_era_block = False
+    era_consecutive_count = 0
     pending_exit_disc = False
     era_extinf_indices: list[int] = []
     era_url_indices: list[int] = []
@@ -972,9 +974,22 @@ def splice_variant_with_era(
                 next_normal_dur = clamp_slot_duration(nxt_dur)
                 break
 
-        if is_crea_url(seg_url) or is_era_url(ch, seg_url):
+        raw_is_crea = is_crea_url(seg_url)
+        raw_is_era = is_era_url(ch, seg_url)
+        force_exit_from_era = (
+            in_era_block
+            and raw_is_era
+            and not raw_is_crea
+            and (
+                era_consecutive_count >= MAX_ERA_CONSECUTIVE_SLOTS
+                or (MIN_SECONDS < dur < SLOT_SECONDS and era_consecutive_count >= 2)
+            )
+        )
+
+        if (raw_is_crea or raw_is_era) and not force_exit_from_era:
+            era_consecutive_count += 1
             pending_exit_disc = False
-            is_crea = is_crea_url(seg_url)
+            is_crea = raw_is_crea
             raw_era_ms = extract_epoch_ms(seg_url, fallback_ms=seg_unix_by_ms)
             fill_epochs: list[int] = []
             need_jump_disc = False
@@ -1019,7 +1034,7 @@ def splice_variant_with_era(
                 if _is_plus_one_sec_jump(candidate_pdt_ms, last_normal_end_ms):
                     cur_ms = candidate_pdt_ms - ONE_SEC_MS
 
-            if not era_url_indices and is_era_url(ch, seg_url):
+            if not era_url_indices and raw_is_era:
                 resolved_dur, first_era_disc = resolve_first_era_duration(
                     era_url=seg_url,
                     current_dur=effective_dur,
@@ -1108,9 +1123,10 @@ def splice_variant_with_era(
             last_was_normal = False
             continue
 
-        # CREA bitti: doğrudan normal daioncdn segmentine geri dön
+        # CREA bitti veya ERA sınırı aşıldı: normal segment / çıkış bloğuna dön
+        era_consecutive_count = 0
         normal_epoch_ms = extract_epoch_ms(seg_url, fallback_ms=cur_ms)
-        emit_exit_disc = pending_exit_disc
+        emit_exit_disc = pending_exit_disc or force_exit_from_era
         pending_exit_disc = False
 
         if in_era_block and last_era_ms is not None:
@@ -1153,7 +1169,7 @@ def splice_variant_with_era(
                         out_of_order = normal_epoch_ms < last_era_ms
                         has_collision = gap_ms == 0
 
-            should_skip_exit = skip_bad_exit and (
+            should_skip_exit = skip_bad_exit and not force_exit_from_era and (
                 (SKIP_BACKWARD_EXIT_SEGMENTS and out_of_order)
                 or (SKIP_COLLIDING_EXIT_SEGMENTS and has_collision)
             )
