@@ -102,7 +102,9 @@ ONE_SEC_MS = 1_000
 PLUS_1S_TOL_MS = 50
 MAX_SEQ_MAP = 4096
 MAX_JUMP_FILL_SLOTS = 16
-MAX_ERA_CONSECUTIVE_SLOTS = 6
+ERA_WINDOW_INITIAL_SLOTS = 6
+ERA_WINDOW_GROW_STEP = 2
+ERA_WINDOW_HARD_CAP_SLOTS = 120
 SHIFT_LAST_ERA_ON_COLLISION = False
 OVERWRITE_ERA_URL_ON_EXIT = False
 SKIP_BACKWARD_EXIT_SEGMENTS = True
@@ -169,6 +171,7 @@ SEQ_URL_MAP: OrderedDict[tuple[str, str, int], str] = OrderedDict()
 # channel -> {"hash": str, "last_extracted_ms": int, "current_ms": int, "last_url": str}
 LAST_1080P_TS_STATE: dict[str, dict[str, object]] = {}
 CREA_STATE: dict[str, dict[str, object]] = {}
+CREA_BREAK_STATE: dict[str, dict[str, object]] = {}
 TS_POLL_THREAD_STARTED = False
 TS_EXECUTOR = ThreadPoolExecutor(max_workers=6, thread_name_prefix="ts-poller")
 
@@ -389,6 +392,91 @@ def check_crea_status(channel: str, quality: str = "1080", force_fetch: bool = F
         }
         CREA_STATE[ch] = info
         return info
+
+
+def _ensure_crea_break_budget(
+    channel: str,
+    raw_items: list[tuple[list[str], Decimal, str, str, int | None]],
+    in_era_block: bool,
+) -> dict[str, object]:
+    """CREA/ERA kuşağı başladığında pencereyi yeniler; bitişe göre otomatik genişletir."""
+    ch = resolve_channel(channel)
+    crea_indices = [i for i, it in enumerate(raw_items) if is_crea_url(it[3])]
+    has_raw_crea = bool(crea_indices)
+    first_crea_idx = crea_indices[0] if has_raw_crea else -1
+    last_crea_idx = crea_indices[-1] if has_raw_crea else -1
+    manifest_sig = (
+        f"{first_crea_idx}:{last_crea_idx}:{len(crea_indices)}"
+        if has_raw_crea
+        else f"era_only:{len(raw_items)}"
+    )
+
+    with STATE_LOCK:
+        st = CREA_BREAK_STATE.get(ch)
+        prev_sig = str(st.get("sig", "")) if st else ""
+        break_id = int(st.get("break_id", 0)) if st else 0
+
+        if has_raw_crea and (not in_era_block or prev_sig != manifest_sig):
+            break_id += 1
+            budget = max(ERA_WINDOW_INITIAL_SLOTS, len(crea_indices) + ERA_WINDOW_GROW_STEP)
+            st = {
+                "break_id": break_id,
+                "sig": manifest_sig,
+                "crea_count": len(crea_indices),
+                "budget": min(ERA_WINDOW_HARD_CAP_SLOTS, budget),
+                "seen_in_break": 0,
+            }
+            CREA_BREAK_STATE[ch] = st
+        elif st is None:
+            st = {
+                "break_id": 1,
+                "sig": manifest_sig,
+                "crea_count": len(crea_indices),
+                "budget": ERA_WINDOW_INITIAL_SLOTS,
+                "seen_in_break": 0,
+            }
+            CREA_BREAK_STATE[ch] = st
+        elif has_raw_crea:
+            st["sig"] = manifest_sig
+            st["crea_count"] = len(crea_indices)
+            target_budget = max(int(st.get("budget", ERA_WINDOW_INITIAL_SLOTS)), len(crea_indices) + 1)
+            st["budget"] = min(ERA_WINDOW_HARD_CAP_SLOTS, target_budget)
+        return dict(st)
+
+
+def _bump_crea_break_budget(channel: str, seen_count: int) -> int:
+    ch = resolve_channel(channel)
+    with STATE_LOCK:
+        st = CREA_BREAK_STATE.get(ch)
+        if st is None:
+            st = {
+                "break_id": 1,
+                "sig": "dynamic",
+                "crea_count": 0,
+                "budget": ERA_WINDOW_INITIAL_SLOTS,
+                "seen_in_break": 0,
+            }
+            CREA_BREAK_STATE[ch] = st
+        budget = int(st.get("budget", ERA_WINDOW_INITIAL_SLOTS))
+        if seen_count >= budget:
+            budget = min(ERA_WINDOW_HARD_CAP_SLOTS, seen_count + ERA_WINDOW_GROW_STEP)
+            st["budget"] = budget
+        st["seen_in_break"] = seen_count
+        return budget
+
+
+def _reset_crea_break_budget(channel: str) -> None:
+    ch = resolve_channel(channel)
+    with STATE_LOCK:
+        st = CREA_BREAK_STATE.get(ch)
+        next_id = (int(st.get("break_id", 0)) if st else 0) + 1
+        CREA_BREAK_STATE[ch] = {
+            "break_id": next_id,
+            "sig": "",
+            "crea_count": 0,
+            "budget": ERA_WINDOW_INITIAL_SLOTS,
+            "seen_in_break": 0,
+        }
 
 
 def _fallback_1080p_url(channel: str) -> str:
@@ -965,6 +1053,9 @@ def splice_variant_with_era(
     era_block_epochs: list[int] = []
     emitted_era_epochs: set[int] = set()
 
+    break_state = _ensure_crea_break_budget(ch, items, in_era_block=False)
+    break_budget = int(break_state.get("budget", ERA_WINDOW_INITIAL_SLOTS))
+
     for idx, (prefix, raw_dur, desc, seg_url, pdt_ms) in enumerate(items):
         dur = clamp_slot_duration(raw_dur)
         dur_ms = dur_to_ms(dur)
@@ -976,18 +1067,31 @@ def splice_variant_with_era(
 
         raw_is_crea = is_crea_url(seg_url)
         raw_is_era = is_era_url(ch, seg_url)
+
+        with STATE_LOCK:
+            crea_live_active = bool(CREA_STATE.get(ch, {}).get("crea", False))
+
+        # CREA varken sınır aşıldı sanılmaz; bütçe dinamik büyür.
+        # Yalnızca raw_is_crea değilken, kuşağı aşan ERA + kısa çıkış veya CREA bitti teyidinde çıkışa düşer.
         force_exit_from_era = (
             in_era_block
             and raw_is_era
             and not raw_is_crea
+            and era_consecutive_count >= break_budget
             and (
-                era_consecutive_count >= MAX_ERA_CONSECUTIVE_SLOTS
-                or (MIN_SECONDS < dur < SLOT_SECONDS and era_consecutive_count >= 2)
+                (MIN_SECONDS < dur < SLOT_SECONDS and era_consecutive_count >= 2)
+                or (not crea_live_active and era_consecutive_count >= ERA_WINDOW_INITIAL_SLOTS)
             )
         )
 
         if (raw_is_crea or raw_is_era) and not force_exit_from_era:
+            if not in_era_block and raw_is_crea:
+                break_state = _ensure_crea_break_budget(ch, items[idx:], in_era_block=False)
+                break_budget = int(break_state.get("budget", ERA_WINDOW_INITIAL_SLOTS))
+                era_consecutive_count = 0
+
             era_consecutive_count += 1
+            break_budget = _bump_crea_break_budget(ch, era_consecutive_count)
             pending_exit_disc = False
             is_crea = raw_is_crea
             raw_era_ms = extract_epoch_ms(seg_url, fallback_ms=seg_unix_by_ms)
@@ -1123,13 +1227,16 @@ def splice_variant_with_era(
             last_was_normal = False
             continue
 
-        # CREA bitti veya ERA sınırı aşıldı: normal segment / çıkış bloğuna dön
+        # CREA bitti veya ERA penceresi kapandı: bir sonraki kuşak için bütçeyi sıfırla
         era_consecutive_count = 0
         normal_epoch_ms = extract_epoch_ms(seg_url, fallback_ms=cur_ms)
         emit_exit_disc = pending_exit_disc or force_exit_from_era
         pending_exit_disc = False
 
         if in_era_block and last_era_ms is not None:
+            _reset_crea_break_budget(ch)
+            break_budget = ERA_WINDOW_INITIAL_SLOTS
+
             is_zero_exit = dur == MIN_SECONDS
             is_short_exit = MIN_SECONDS < dur < SLOT_SECONDS
 
@@ -1309,6 +1416,7 @@ def health():
             channels=list(CHANNELS.keys()),
             channel_timestamps_ms=ts_map,
             crea_state=CREA_STATE,
+            crea_break_state=CREA_BREAK_STATE,
             in_flight_ts=list(CHANNEL_IN_FLIGHT),
             era_bases={k: get_era_base(k) for k in CHANNELS},
             variants_cached=[f"{k[0]}:{k[1]}" for k in VARIANT_CACHE.keys()],
