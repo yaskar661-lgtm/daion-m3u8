@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
+import hashlib
 import logging
 import math
 import os
+import random
 import re
 import threading
 import time
@@ -103,9 +106,11 @@ SHIFT_LAST_ERA_ON_COLLISION = False
 OVERWRITE_ERA_URL_ON_EXIT = False
 SKIP_BACKWARD_EXIT_SEGMENTS = True
 SKIP_COLLIDING_EXIT_SEGMENTS = True
-USE_TIMESTAMP_ROUTE_FOR_ERA = True
-TIMESTAMP_FETCH_TTL_SEC = 1.0
-HTTP_TIMEOUT = (2.0, 5.0)
+TS_POLL_INTERVAL_SEC = 1.25
+TS_MAX_AGE_SEC = 1.0
+MAX_TS_DRIFT_MS = 30_000
+HTTP_TIMEOUT = (1.5, 3.5)
+POLL_HTTP_TIMEOUT = (1.0, 2.0)
 EPOCH_ZERO = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 HEADERS = {
@@ -126,6 +131,7 @@ TARGET_DUR_RE = re.compile(r"^#EXT-X-TARGETDURATION:(\d+)")
 DISCONT_RE = re.compile(r"^#EXT-X-DISCONTINUITY$")
 PDT_LINE_RE = re.compile(r"^#EXT-X-PROGRAM-DATE-TIME:(.+)$")
 SCHEME_RE = re.compile(r"^https?://", re.IGNORECASE)
+SEG_MS_EPOCH_RE = re.compile(r"-(\d{10,})(?:_era)?\.ts$", re.IGNORECASE)
 ERA_EPOCH_RE = re.compile(r"-(1\d{9,12})(?:_era)?\.ts(?:\?|$)", re.IGNORECASE)
 URL_EPOCH_RE = re.compile(r"[-_](\d{10,})(?:_era)?\.ts(?:\?|$)", re.IGNORECASE)
 
@@ -134,8 +140,8 @@ def _build_session() -> requests.Session:
     sess = requests.Session()
     sess.headers.update(HEADERS)
     retry = Retry(
-        total=2,
-        backoff_factor=0.2,
+        total=1,
+        backoff_factor=0.15,
         status_forcelist=(429, 500, 502, 503, 504),
         allowed_methods=("GET", "HEAD"),
     )
@@ -148,6 +154,9 @@ def _build_session() -> requests.Session:
 SESSION = _build_session()
 
 STATE_LOCK = threading.Lock()
+CHANNEL_POLL_LOCKS: dict[str, threading.Lock] = {ch: threading.Lock() for ch in CHANNELS}
+CHANNEL_IN_FLIGHT: set[str] = set()
+CHANNEL_LAST_POLL_MONO: dict[str, float] = {}
 IN_FLIGHT: set[str] = set()
 NEG_CACHE: dict[str, float] = {}
 MASTER_CACHE: dict[str, dict[str, object]] = {}
@@ -155,79 +164,11 @@ VARIANT_CACHE: dict[tuple[str, str], tuple[float, float, str]] = {}
 VARIANT_LAST_GOOD_URL: dict[tuple[str, str], str] = {}
 SEQ_URL_MAP: OrderedDict[tuple[str, str, int], str] = OrderedDict()
 
-# --- Thread tabanlı 10s slot unix ms timestamp durumu ---
-LATEST_TIMESTAMP_MS: int = (int(time.time() * 1000) // SLOT_MS) * SLOT_MS
-LAST_TS_REFRESH_MONO: float = 0.0
-TS_THREAD_STARTED = False
-TS_ROUTE_CACHE: tuple[float, int] | None = None
-
-
-def align_unix_ms_to_slot(now_ms: int | None = None) -> int:
-    """Saniyenin birler basamağı 0 olacak şekilde (10s slot) unix ms döndürür."""
-    base_ms = int(time.time() * 1000) if now_ms is None else now_ms
-    return (base_ms // SLOT_MS) * SLOT_MS
-
-
-def get_latest_timestamp_ms() -> int:
-    with STATE_LOCK:
-        return LATEST_TIMESTAMP_MS
-
-
-def _timestamp_updater_loop(poll_interval_sec: float = 0.5) -> None:
-    global LATEST_TIMESTAMP_MS, LAST_TS_REFRESH_MONO
-    while True:
-        aligned_ms = align_unix_ms_to_slot()
-        mono_now = time.monotonic()
-        with STATE_LOCK:
-            if aligned_ms != LATEST_TIMESTAMP_MS:
-                LATEST_TIMESTAMP_MS = aligned_ms
-            LAST_TS_REFRESH_MONO = mono_now
-        # Bir sonraki 10s sınırına kadar en fazla poll_interval_sec uyu
-        rem_ms = SLOT_MS - (int(time.time() * 1000) % SLOT_MS)
-        sleep_sec = min(poll_interval_sec, max(0.05, rem_ms / 1000.0))
-        time.sleep(sleep_sec)
-
-
-def ensure_timestamp_thread() -> None:
-    global TS_THREAD_STARTED
-    with STATE_LOCK:
-        if TS_THREAD_STARTED:
-            return
-        t = threading.Thread(target=_timestamp_updater_loop, daemon=True, name="ts-slot-updater")
-        t.start()
-        TS_THREAD_STARTED = True
-
-
-def fetch_timestamp_from_route(host_netloc: str | None = None) -> int:
-    """http://{flask_host}/timestamp.txt içeriğini çeker; hata/timeout olursa bellek içi değeri döner."""
-    global TS_ROUTE_CACHE
-    ensure_timestamp_thread()
-    fallback_ms = get_latest_timestamp_ms()
-
-    if not USE_TIMESTAMP_ROUTE_FOR_ERA:
-        return fallback_ms
-
-    now_mono = time.monotonic()
-    with STATE_LOCK:
-        if TS_ROUTE_CACHE is not None and (now_mono - TS_ROUTE_CACHE[0]) <= TIMESTAMP_FETCH_TTL_SEC:
-            return TS_ROUTE_CACHE[1]
-
-    port = os.environ.get("PORT", "5000")
-    host = (host_netloc or f"127.0.0.1:{port}").strip()
-    url = f"http://{host}/timestamp.txt"
-    try:
-        resp = requests.get(url, timeout=(0.15, 0.35))
-        resp.raise_for_status()
-        parsed = int(resp.text.strip())
-        if parsed > 0:
-            aligned = align_unix_ms_to_slot(parsed)
-            with STATE_LOCK:
-                TS_ROUTE_CACHE = (time.monotonic(), aligned)
-            return aligned
-    except Exception:
-        return fallback_ms
-
-    return fallback_ms
+# Kanal bazlı 1080p son timestamp durumu:
+# channel -> {"hash": str, "last_extracted_ms": int, "current_ms": int, "last_url": str}
+LAST_1080P_TS_STATE: dict[str, dict[str, object]] = {}
+TS_POLL_THREAD_STARTED = False
+TS_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="ts-poller")
 
 
 @app.after_request
@@ -263,22 +204,6 @@ def get_era_slot_shift(channel: str) -> int:
         return 0
 
 
-def build_era_segment_url(
-    channel: str,
-    quality: str,
-    seg_unix_by_ms: int | None = None,
-    host_netloc: str | None = None,
-) -> str | None:
-    base = get_era_base(channel)
-    if not base:
-        return None
-    name = get_era_name(channel)
-    q = quality if quality in QUALITY_MAP else "720p"
-    route_ms = fetch_timestamp_from_route(host_netloc)
-    chosen_ms = seg_unix_by_ms if (seg_unix_by_ms is not None and seg_unix_by_ms > 0) else route_ms
-    return f"{base}{name}/{name}_{q}-{chosen_ms}_era.ts"
-
-
 def is_crea_url(url: str) -> bool:
     return "crea" in url.lower()
 
@@ -291,6 +216,189 @@ def is_era_url(channel: str, url: str) -> bool:
     if not base:
         return False
     return lowered.startswith(base.lower())
+
+
+def normalize_url(line: str, base_url: str) -> str:
+    cleaned = line.strip()
+    if SCHEME_RE.match(cleaned):
+        full = cleaned
+    else:
+        full = urljoin(base_url.rstrip("/") + "/", cleaned.lstrip("/"))
+    return full[:-1] if full.endswith("?") else full
+
+
+def fetch_text(url: str, timeout: tuple[float, float] = HTTP_TIMEOUT) -> str:
+    resp = SESSION.get(url, timeout=timeout)
+    resp.raise_for_status()
+    return resp.text
+
+
+def extract_last_ts_between_dash_and_ts(m3u8_text: str) -> tuple[int | None, str]:
+    """1080p m3u8 içindeki son segment satırında '-' ile '.ts' arasındaki unix timestamp'i döner."""
+    last_seg_line = ""
+    for line in m3u8_text.splitlines():
+        s = line.strip()
+        if s and not s.startswith("#"):
+            last_seg_line = s
+    if not last_seg_line:
+        return None, ""
+
+    path_part = last_seg_line.split("?", 1)[0]
+    m = SEG_MS_EPOCH_RE.search(path_part)
+    if not m:
+        return None, last_seg_line
+    raw_val = int(m.group(1))
+    ms_val = raw_val * 1000 if raw_val < 10**12 else raw_val
+    return ms_val, last_seg_line
+
+
+def _apply_1080p_manifest_timestamp(channel: str, raw_m3u8: str) -> int:
+    ch = resolve_channel(channel)
+    extracted_ms, last_url = extract_last_ts_between_dash_and_ts(raw_m3u8)
+    content_hash = hashlib.sha1(raw_m3u8.encode("utf-8", errors="ignore")).hexdigest()
+
+    with STATE_LOCK:
+        st = LAST_1080P_TS_STATE.get(ch)
+        if extracted_ms is None:
+            return int(st["current_ms"]) if st is not None else 0  # type: ignore[arg-type]
+
+        if st is None:
+            LAST_1080P_TS_STATE[ch] = {
+                "hash": content_hash,
+                "last_extracted_ms": extracted_ms,
+                "current_ms": extracted_ms,
+                "last_url": last_url,
+            }
+            return extracted_ms
+
+        prev_hash = str(st["hash"])
+        prev_current_ms = int(st["current_ms"])  # type: ignore[arg-type]
+
+        if content_hash != prev_hash:
+            candidate_ms = max(prev_current_ms, extracted_ms) + ONE_SEC_MS
+            if candidate_ms - extracted_ms > MAX_TS_DRIFT_MS:
+                current_ms = extracted_ms + ONE_SEC_MS
+            else:
+                current_ms = candidate_ms
+        else:
+            current_ms = prev_current_ms
+
+        LAST_1080P_TS_STATE[ch] = {
+            "hash": content_hash,
+            "last_extracted_ms": extracted_ms,
+            "current_ms": current_ms,
+            "last_url": last_url,
+        }
+        return current_ms
+
+
+def _refresh_channel_ts_worker(ch: str) -> None:
+    lock = CHANNEL_POLL_LOCKS.get(ch)
+    if lock is not None and not lock.acquire(blocking=False):
+        return
+    try:
+        _, variants = get_master_and_variants(ch)
+        with STATE_LOCK:
+            variant_url = variants.get("1080p") or VARIANT_LAST_GOOD_URL.get((ch, "1080p"))
+        if not variant_url:
+            return
+
+        raw_m3u8 = fetch_text(variant_url, timeout=POLL_HTTP_TIMEOUT)
+        ts = time.monotonic()
+        with STATE_LOCK:
+            VARIANT_CACHE[(ch, "1080p")] = (ts + VARIANT_TTL_SEC, ts, raw_m3u8)
+            VARIANT_LAST_GOOD_URL[(ch, "1080p")] = variant_url
+            NEG_CACHE.pop(f"var:{ch}:1080p", None)
+        _apply_1080p_manifest_timestamp(ch, raw_m3u8)
+    except Exception:
+        with STATE_LOCK:
+            NEG_CACHE[f"var:{ch}:1080p"] = time.monotonic() + NEG_COOLDOWN_SEC
+    finally:
+        with STATE_LOCK:
+            CHANNEL_IN_FLIGHT.discard(ch)
+        if lock is not None:
+            lock.release()
+
+
+def trigger_channel_ts_refresh_async(channel: str, force: bool = False) -> bool:
+    ch = resolve_channel(channel)
+    now = time.monotonic()
+    with STATE_LOCK:
+        if ch in CHANNEL_IN_FLIGHT:
+            return False
+        neg_until = NEG_CACHE.get(f"var:{ch}:1080p", 0.0)
+        last_poll = CHANNEL_LAST_POLL_MONO.get(ch, 0.0)
+        if not force:
+            if now < neg_until or (now - last_poll) < TS_MAX_AGE_SEC:
+                return False
+        CHANNEL_IN_FLIGHT.add(ch)
+        CHANNEL_LAST_POLL_MONO[ch] = now
+
+    TS_EXECUTOR.submit(_refresh_channel_ts_worker, ch)
+    return True
+
+
+def get_channel_timestamp_nonblocking(channel: str) -> int:
+    ch = resolve_channel(channel)
+    ensure_continuous_ts_thread()
+    trigger_channel_ts_refresh_async(ch, force=False)
+
+    with STATE_LOCK:
+        st = LAST_1080P_TS_STATE.get(ch)
+        if st is not None:
+            return int(st["current_ms"])  # type: ignore[arg-type]
+
+    # İlk açılışta henüz hiç veri yoksa tek seferlik kısa bekleme ile seed'le
+    trigger_channel_ts_refresh_async(ch, force=True)
+    deadline = time.monotonic() + 0.4
+    while time.monotonic() < deadline:
+        with STATE_LOCK:
+            st = LAST_1080P_TS_STATE.get(ch)
+            if st is not None:
+                return int(st["current_ms"])  # type: ignore[arg-type]
+        time.sleep(0.05)
+
+    return (int(time.time() * 1000) // ONE_SEC_MS) * ONE_SEC_MS
+
+
+def _continuous_1080p_ts_loop() -> None:
+    while True:
+        for ch in list(CHANNELS.keys()):
+            trigger_channel_ts_refresh_async(ch, force=False)
+            time.sleep(random.uniform(0.05, 0.15))
+        time.sleep(TS_POLL_INTERVAL_SEC)
+
+
+def ensure_continuous_ts_thread() -> None:
+    global TS_POLL_THREAD_STARTED
+    with STATE_LOCK:
+        if TS_POLL_THREAD_STARTED:
+            return
+        t = threading.Thread(
+            target=_continuous_1080p_ts_loop,
+            daemon=True,
+            name="ts-1080p-poller",
+        )
+        t.start()
+        TS_POLL_THREAD_STARTED = True
+
+
+def build_era_segment_url(
+    channel: str,
+    quality: str,
+    seg_unix_by_ms: int | None = None,
+) -> str | None:
+    base = get_era_base(channel)
+    if not base:
+        return None
+    name = get_era_name(channel)
+    q = quality if quality in QUALITY_MAP else "720p"
+    ts_ms = (
+        seg_unix_by_ms
+        if (seg_unix_by_ms is not None and seg_unix_by_ms > 0)
+        else get_channel_timestamp_nonblocking(channel)
+    )
+    return f"{base}{name}/{name}_{q}-{ts_ms}_era.ts"
 
 
 def extract_epoch_ms(seg_url: str, fallback_ms: int) -> int:
@@ -347,21 +455,6 @@ def build_master_m3u8(channel: str) -> str:
         )
         lines.append(f"{ch}_{q}.m3u8")
     return "\n".join(lines) + "\n"
-
-
-def normalize_url(line: str, base_url: str) -> str:
-    cleaned = line.strip()
-    if SCHEME_RE.match(cleaned):
-        full = cleaned
-    else:
-        full = urljoin(base_url.rstrip("/") + "/", cleaned.lstrip("/"))
-    return full[:-1] if full.endswith("?") else full
-
-
-def fetch_text(url: str) -> str:
-    resp = SESSION.get(url, timeout=HTTP_TIMEOUT)
-    resp.raise_for_status()
-    return resp.text
 
 
 def get_master_and_variants(channel: str) -> tuple[str, dict[str, str]]:
@@ -459,6 +552,8 @@ def _get_variant_cached_swr(channel: str, quality: str) -> tuple[str, str]:
                 VARIANT_CACHE[cache_key] = (ts + VARIANT_TTL_SEC, ts, raw)
                 VARIANT_LAST_GOOD_URL[cache_key] = variant_url
                 NEG_CACHE.pop(key, None)
+            if quality == "1080p":
+                _apply_1080p_manifest_timestamp(ch, raw)
         except Exception:
             with STATE_LOCK:
                 NEG_CACHE[key] = time.monotonic() + NEG_COOLDOWN_SEC
@@ -467,7 +562,7 @@ def _get_variant_cached_swr(channel: str, quality: str) -> tuple[str, str]:
                 IN_FLIGHT.discard(key)
 
     if stale is not None:
-        threading.Thread(target=_refresh, daemon=True).start()
+        TS_EXECUTOR.submit(_refresh)
         return stale, variant_url
 
     try:
@@ -477,6 +572,8 @@ def _get_variant_cached_swr(channel: str, quality: str) -> tuple[str, str]:
             VARIANT_CACHE[cache_key] = (ts + VARIANT_TTL_SEC, ts, raw)
             VARIANT_LAST_GOOD_URL[cache_key] = variant_url
             NEG_CACHE.pop(key, None)
+        if quality == "1080p":
+            _apply_1080p_manifest_timestamp(ch, raw)
         return raw, variant_url
     except Exception:
         with STATE_LOCK:
@@ -683,9 +780,8 @@ def _append_era_segment(
     era_pdt_indices: list[int],
     era_block_epochs: list[int],
     emitted_era_epochs: set[int],
-    host_netloc: str | None = None,
 ) -> int:
-    era_url = build_era_segment_url(channel, quality, epoch_ms, host_netloc=host_netloc)
+    era_url = build_era_segment_url(channel, quality, epoch_ms)
     chosen_url = era_url if era_url else fallback_url
     out.append(f"#EXT-X-PROGRAM-DATE-TIME:{format_ms_pdt(cur_ms)}")
     era_pdt_indices.append(len(out) - 1)
@@ -706,9 +802,7 @@ def splice_variant_with_era(
     max_segments: int = MAX_SEGMENTS,
     use_302_routes: bool = False,
     skip_bad_exit: bool = True,
-    host_netloc: str | None = None,
 ) -> str:
-    ensure_timestamp_thread()
     ch = resolve_channel(channel)
     slot_shift = get_era_slot_shift(ch)
     src_lines = [ln.strip() for ln in source_m3u8.splitlines() if ln.strip()]
@@ -747,15 +841,14 @@ def splice_variant_with_era(
             current_extinf = None
 
     first_pdt_ms = next((it[4] for it in items if it[4] is not None), int(time.time() * 1000))
+    seg_unix_by_ms = get_channel_timestamp_nonblocking(ch)
 
     out: list[str] = list(header)
     cur_ms: int = first_pdt_ms
-    last_normal_ms: int | None = None
     last_normal_dur: Decimal | None = None
     last_normal_end_ms: int | None = None
     last_was_normal = False
     last_era_ms: int | None = None
-    pre_crea_ts_ms: int | None = None
     in_era_block = False
     pending_exit_disc = False
     era_extinf_indices: list[int] = []
@@ -776,8 +869,7 @@ def splice_variant_with_era(
         if is_crea_url(seg_url) or is_era_url(ch, seg_url):
             pending_exit_disc = False
             is_crea = is_crea_url(seg_url)
-            route_ts_ms = fetch_timestamp_from_route(host_netloc)
-            raw_era_ms = extract_epoch_ms(seg_url, fallback_ms=route_ts_ms)
+            raw_era_ms = extract_epoch_ms(seg_url, fallback_ms=seg_unix_by_ms)
             fill_epochs: list[int] = []
             need_jump_disc = False
 
@@ -787,28 +879,12 @@ def splice_variant_with_era(
                 era_pdt_indices = []
                 era_block_epochs = []
 
-                has_short_entry = (
-                    last_normal_dur is not None and MIN_SECONDS < last_normal_dur < SLOT_SECONDS
-                )
-                if has_short_entry and last_normal_ms is not None:
-                    anchor_ms = last_normal_ms
-                    cand = anchor_ms + SLOT_MS
-                    while cand < raw_era_ms and len(fill_epochs) < MAX_JUMP_FILL_SLOTS:
-                        if cand not in emitted_era_epochs:
-                            fill_epochs.append(cand)
-                        cand += SLOT_MS
-                    next_era_ms = raw_era_ms if is_era_url(ch, seg_url) else max(anchor_ms + SLOT_MS, raw_era_ms)
-                    if next_era_ms in emitted_era_epochs:
-                        next_era_ms = max(emitted_era_epochs) + SLOT_MS
-                    effective_dur = SLOT_SECONDS if is_crea else dur
-                else:
-                    effective_dur = SLOT_SECONDS if is_crea else dur
-                    base_ts_ms = last_normal_ms if last_normal_ms is not None else raw_era_ms
-                    extra_slot = 1 if (last_normal_dur is not None and last_normal_dur == SLOT_SECONDS) else 0
-                    next_era_ms = max(0, ((base_ts_ms // SLOT_MS) + slot_shift + extra_slot) * SLOT_MS)
-                    if last_normal_ms is not None and next_era_ms == last_normal_ms:
-                        next_era_ms += SLOT_MS
-                pre_crea_ts_ms = next_era_ms
+                base_ts_ms = seg_unix_by_ms if seg_unix_by_ms > 0 else raw_era_ms
+                extra_slot = 1 if (last_normal_dur is not None and last_normal_dur == SLOT_SECONDS) else 0
+                next_era_ms = max(0, ((base_ts_ms // SLOT_MS) + slot_shift + extra_slot) * SLOT_MS)
+                if next_era_ms in emitted_era_epochs:
+                    next_era_ms = max(emitted_era_epochs) + SLOT_MS
+                effective_dur = SLOT_SECONDS if is_crea else dur
             else:
                 effective_dur = SLOT_SECONDS if is_crea else dur
                 expected_ms = (last_era_ms or raw_era_ms) + SLOT_MS
@@ -848,11 +924,7 @@ def splice_variant_with_era(
                 if first_era_disc:
                     need_jump_disc = True
 
-            need_entry_disc = last_was_normal or need_jump_disc or (
-                not in_era_block
-                and last_normal_ms is not None
-                and next_era_ms == last_normal_ms
-            )
+            need_entry_disc = last_was_normal or need_jump_disc
 
             prefix_iter = [t for t in prefix if not DISCONT_RE.match(t)] if is_crea else prefix
             for tag in prefix_iter:
@@ -876,7 +948,6 @@ def splice_variant_with_era(
                     era_pdt_indices=era_pdt_indices,
                     era_block_epochs=era_block_epochs,
                     emitted_era_epochs=emitted_era_epochs,
-                    host_netloc=host_netloc,
                 )
 
             cur_ms = _append_era_segment(
@@ -893,7 +964,6 @@ def splice_variant_with_era(
                 era_pdt_indices=era_pdt_indices,
                 era_block_epochs=era_block_epochs,
                 emitted_era_epochs=emitted_era_epochs,
-                host_netloc=host_netloc,
             )
 
             last_era_ms = next_era_ms
@@ -901,7 +971,7 @@ def splice_variant_with_era(
             last_was_normal = False
             continue
 
-        # Normal yayına dönüş
+        # CREA bitti: doğrudan normal daioncdn segmentine geri dön
         normal_epoch_ms = extract_epoch_ms(seg_url, fallback_ms=cur_ms)
         emit_exit_disc = pending_exit_disc
         pending_exit_disc = False
@@ -924,31 +994,6 @@ def splice_variant_with_era(
                     _shift_pdt_lines_from(out, last_era_pdt_idx, -ONE_SEC_MS)
                     cur_ms -= ONE_SEC_MS
 
-                if normal_epoch_ms > last_era_ms:
-                    fill_cursor = last_era_ms + SLOT_MS
-                    added = 0
-                    while fill_cursor < normal_epoch_ms and added < MAX_JUMP_FILL_SLOTS:
-                        if fill_cursor not in emitted_era_epochs:
-                            cur_ms = _append_era_segment(
-                                out=out,
-                                channel=ch,
-                                quality=quality,
-                                epoch_ms=fill_cursor,
-                                dur=SLOT_SECONDS,
-                                desc="no desc",
-                                cur_ms=cur_ms,
-                                fallback_url=seg_url,
-                                era_extinf_indices=era_extinf_indices,
-                                era_url_indices=era_url_indices,
-                                era_pdt_indices=era_pdt_indices,
-                                era_block_epochs=era_block_epochs,
-                                emitted_era_epochs=emitted_era_epochs,
-                                host_netloc=host_netloc,
-                            )
-                            last_era_ms = fill_cursor
-                            added += 1
-                        fill_cursor += SLOT_MS
-
                 if era_extinf_indices:
                     _, desc_last = parse_extinf(out[era_extinf_indices[-1]])
                     out[era_extinf_indices[-1]] = format_extinf(SLOT_SECONDS - dur, desc_last)
@@ -961,7 +1006,7 @@ def splice_variant_with_era(
             if has_collision and SHIFT_LAST_ERA_ON_COLLISION and era_url_indices:
                 shifted_ms = max(0, last_era_ms - SLOT_MS)
                 if (prev_epoch is None or shifted_ms != prev_epoch) and shifted_ms not in emitted_era_epochs:
-                    shifted_url = build_era_segment_url(ch, quality, shifted_ms, host_netloc=host_netloc)
+                    shifted_url = build_era_segment_url(ch, quality, shifted_ms)
                     if shifted_url:
                         out[era_url_indices[-1]] = shifted_url
                         era_block_epochs[-1] = shifted_ms
@@ -993,13 +1038,11 @@ def splice_variant_with_era(
 
             in_era_block = False
             last_era_ms = None
-            pre_crea_ts_ms = None
             era_extinf_indices = []
             era_url_indices = []
             era_pdt_indices = []
             era_block_epochs = []
 
-        last_normal_ms = normal_epoch_ms
         last_normal_dur = dur
         last_was_normal = True
 
@@ -1053,18 +1096,21 @@ def splice_variant_with_era(
     return "\n".join(out) + "\n"
 
 
-@app.route("/timestamp.txt")
-def timestamp_txt():
-    ensure_timestamp_thread()
-    ts_ms = align_unix_ms_to_slot()
-    with STATE_LOCK:
-        global LATEST_TIMESTAMP_MS
-        LATEST_TIMESTAMP_MS = ts_ms
+@app.route("/<channel>/timestamp.txt")
+def channel_timestamp_txt(channel: str):
+    if channel not in CHANNELS:
+        abort(404)
+    ts_ms = get_channel_timestamp_nonblocking(channel)
     return Response(
         f"{ts_ms}\n",
         mimetype="text/plain; charset=utf-8",
         headers={"Cache-Control": "no-store"},
     )
+
+
+@app.route("/timestamp.txt")
+def default_timestamp_txt():
+    return channel_timestamp_txt("haberturktv")
 
 
 @app.route("/<path:subpath>", methods=["OPTIONS"])
@@ -1074,12 +1120,17 @@ def cors_preflight(subpath: str):
 
 @app.route("/health")
 def health():
-    ensure_timestamp_thread()
+    ensure_continuous_ts_thread()
     with STATE_LOCK:
+        ts_map = {
+            ch: int(info["current_ms"])  # type: ignore[arg-type]
+            for ch, info in LAST_1080P_TS_STATE.items()
+        }
         return jsonify(
             status="ok",
-            timestamp_ms=LATEST_TIMESTAMP_MS,
             channels=list(CHANNELS.keys()),
+            channel_timestamps_ms=ts_map,
+            in_flight_ts=list(CHANNEL_IN_FLIGHT),
             era_bases={k: get_era_base(k) for k in CHANNELS},
             variants_cached=[f"{k[0]}:{k[1]}" for k in VARIANT_CACHE.keys()],
             seq_map_size=len(SEQ_URL_MAP),
@@ -1117,6 +1168,8 @@ def variant_channel(channel: str, quality: str, ch_name: str | None = None):
     if posted:
         source_m3u8 = posted
         variant_base_url = str(CHANNELS[channel]["master_url"]).rsplit("/", 1)[0] + "/"
+        if quality == "1080p":
+            _apply_1080p_manifest_timestamp(channel, source_m3u8)
     else:
         try:
             source_m3u8, variant_url = _get_variant_cached_swr(channel, quality)
@@ -1132,7 +1185,6 @@ def variant_channel(channel: str, quality: str, ch_name: str | None = None):
         max_segments=max_segments,
         use_302_routes=use_302,
         skip_bad_exit=skip_bad_exit,
-        host_netloc=request.host,
     )
     return Response(
         rendered,
@@ -1157,6 +1209,6 @@ def segment_redirect(channel: str, ch_name: str, quality: str, sequence: int):
 
 
 if __name__ == "__main__":
-    ensure_timestamp_thread()
+    ensure_continuous_ts_thread()
     port = int(os.environ.get("PORT", "5000"))
     app.run(host="0.0.0.0", port=port, debug=False, threaded=True)
