@@ -320,25 +320,36 @@ def check_crea_status(channel: str, quality: str = "1080", force_fetch: bool = F
             expires_at, _, val = cached
             if now_mono < expires_at and "#EXTINF:" in val:
                 raw_m3u8 = val
+        st = LAST_1080P_TS_STATE.get(ch)
+        prev_crea = CREA_STATE.get(ch, {})
+        fallback_ms = int(st["current_ms"]) if st is not None else (int(time.time() * 1000) // ONE_SEC_MS) * ONE_SEC_MS
 
     if not raw_m3u8:
-        try:
-            raw_m3u8, variant_url = _get_variant_cached_swr(ch, q_norm)
-            if variant_url:
-                with STATE_LOCK:
-                    VARIANT_LAST_GOOD_URL[(ch, q_norm)] = variant_url
-        except Exception:
-            with STATE_LOCK:
-                st = LAST_1080P_TS_STATE.get(ch)
-                prev_crea = CREA_STATE.get(ch, {})
+        if force_fetch:
+            try:
+                raw_m3u8, variant_url = _get_variant_cached_swr(ch, q_norm)
+                if variant_url:
+                    with STATE_LOCK:
+                        VARIANT_LAST_GOOD_URL[(ch, q_norm)] = variant_url
+            except Exception:
                 return {
                     "channel": ch,
                     "quality": q_norm,
                     "crea": bool(prev_crea.get("crea", False)),
                     "matched_url": str(prev_crea.get("matched_url", "")),
-                    "timestamp_ms": int(st["current_ms"]) if st else 0,  # type: ignore[arg-type]
+                    "timestamp_ms": fallback_ms,
                     "source": "fallback",
                 }
+        else:
+            trigger_channel_ts_refresh_async(ch, force=False)
+            return {
+                "channel": ch,
+                "quality": q_norm,
+                "crea": bool(prev_crea.get("crea", False)),
+                "matched_url": str(prev_crea.get("matched_url", "")),
+                "timestamp_ms": fallback_ms,
+                "source": "nonblocking_seed",
+            }
 
     has_crea, matched_url = _manifest_has_crea_or_era(ch, raw_m3u8)
     extracted_ms, last_url = extract_last_ts_between_dash_and_ts(raw_m3u8)
@@ -346,8 +357,8 @@ def check_crea_status(channel: str, quality: str = "1080", force_fetch: bool = F
 
     with STATE_LOCK:
         st = LAST_1080P_TS_STATE.get(ch)
-        prev_current_ms = int(st["current_ms"]) if st else 0  # type: ignore[arg-type]
-        prev_hash = str(st["hash"]) if st else ""
+        prev_current_ms = int(st["current_ms"]) if st is not None else 0  # type: ignore[arg-type]
+        prev_hash = str(st["hash"]) if st is not None else ""
         base_ms = max(prev_current_ms, extracted_ms or 0)
 
         if has_crea:
@@ -362,9 +373,9 @@ def check_crea_status(channel: str, quality: str = "1080", force_fetch: bool = F
 
         LAST_1080P_TS_STATE[ch] = {
             "hash": content_hash,
-            "last_extracted_ms": extracted_ms or (int(st["last_extracted_ms"]) if st else 0),  # type: ignore[arg-type]
+            "last_extracted_ms": extracted_ms or (int(st["last_extracted_ms"]) if st is not None else 0),  # type: ignore[arg-type]
             "current_ms": new_ms,
-            "last_url": last_url or (str(st["last_url"]) if st else ""),
+            "last_url": last_url or (str(st["last_url"]) if st is not None else ""),
         }
         info: dict[str, object] = {
             "channel": ch,
@@ -441,22 +452,14 @@ def trigger_channel_ts_refresh_async(channel: str, force: bool = False) -> bool:
 
 def get_channel_timestamp_nonblocking(channel: str) -> int:
     ch = resolve_channel(channel)
-    ensure_continuous_ts_thread()
+    if not TS_POLL_THREAD_STARTED:
+        ensure_continuous_ts_thread()
     trigger_channel_ts_refresh_async(ch, force=False)
 
     with STATE_LOCK:
         st = LAST_1080P_TS_STATE.get(ch)
         if st is not None:
             return int(st["current_ms"])  # type: ignore[arg-type]
-
-    trigger_channel_ts_refresh_async(ch, force=True)
-    deadline = time.monotonic() + 0.25
-    while time.monotonic() < deadline:
-        with STATE_LOCK:
-            st = LAST_1080P_TS_STATE.get(ch)
-            if st is not None:
-                return int(st["current_ms"])  # type: ignore[arg-type]
-        time.sleep(0.025)
 
     return (int(time.time() * 1000) // ONE_SEC_MS) * ONE_SEC_MS
 
@@ -471,19 +474,18 @@ def _continuous_1080p_ts_loop() -> None:
 
 def ensure_continuous_ts_thread() -> None:
     global TS_POLL_THREAD_STARTED
+    if TS_POLL_THREAD_STARTED:
+        return
     with STATE_LOCK:
         if TS_POLL_THREAD_STARTED:
             return
+        TS_POLL_THREAD_STARTED = True
         t = threading.Thread(
             target=_continuous_1080p_ts_loop,
             daemon=True,
             name="ts-1080p-poller",
         )
         t.start()
-        TS_POLL_THREAD_STARTED = True
-        for ch in CHANNELS:
-            TS_EXECUTOR.submit(get_master_and_variants, ch)
-            trigger_channel_ts_refresh_async(ch, force=True)
 
 
 def build_era_segment_url(
@@ -1216,7 +1218,8 @@ def crea_status_route():
 def channel_timestamp_txt(channel: str):
     if channel not in CHANNELS:
         abort(404)
-    ensure_continuous_ts_thread()
+    if not TS_POLL_THREAD_STARTED:
+        ensure_continuous_ts_thread()
 
     status = check_crea_status(channel, quality="1080", force_fetch=False)
     ts_ms = int(status["timestamp_ms"])  # type: ignore[arg-type]
@@ -1247,7 +1250,8 @@ def cors_preflight(subpath: str):
 
 @app.route("/health")
 def health():
-    ensure_continuous_ts_thread()
+    if not TS_POLL_THREAD_STARTED:
+        ensure_continuous_ts_thread()
     with STATE_LOCK:
         ts_map = {
             ch: int(info["current_ms"])  # type: ignore[arg-type]
