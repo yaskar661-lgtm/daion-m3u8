@@ -96,7 +96,6 @@ NEG_COOLDOWN_SEC = 3.0
 MIN_SECONDS = Decimal("0")
 SLOT_SECONDS = Decimal("10")
 SLOT_MS = 10_000
-STEP_MS = 1_000
 MAX_SEQ_MAP = 4096
 TS_POLL_INTERVAL_SEC = 0.8
 TS_MAX_AGE_SEC = 0.6
@@ -464,11 +463,12 @@ def _apply_1080p_manifest_timestamp(channel: str, raw_m3u8: str) -> int:
         prev_ms = int(st["current_ms"]) if st is not None else 0  # type: ignore[arg-type]
         prev_hash = str(st["hash"]) if st is not None else ""
         base_ms = max(prev_ms, extracted_ms or 0)
+        step_ms = SLOT_MS
 
         if has_crea:
-            new_ms = (base_ms + STEP_MS) if (content_hash != prev_hash or prev_ms == 0) else (prev_ms + STEP_MS)
+            new_ms = (base_ms + step_ms) if (content_hash != prev_hash or prev_ms == 0) else (prev_ms + step_ms)
             if extracted_ms and (new_ms - extracted_ms) > MAX_TS_DRIFT_MS:
-                new_ms = extracted_ms + STEP_MS
+                new_ms = extracted_ms + step_ms
         else:
             new_ms = base_ms if base_ms > 0 else prev_ms
 
@@ -792,6 +792,22 @@ def register_seq_urls(channel: str, quality: str, urls: list[str]) -> None:
             SEQ_URL_MAP.popitem(last=False)
 
 
+def _detect_normal_step_ms(items: list[tuple[list[str], Decimal, str, str, int | None]]) -> int:
+    timestamps: list[int] = []
+    for _, _, _, seg_url, _ in items:
+        if is_crea_url(seg_url):
+            continue
+        ts = extract_dash_ts(seg_url)
+        if ts is not None and (not timestamps or ts != timestamps[-1]):
+            timestamps.append(ts)
+
+    diffs = [b - a for a, b in zip(timestamps, timestamps[1:]) if 0 < (b - a) <= 60_000]
+    if not diffs:
+        return SLOT_MS
+    diffs.sort()
+    return diffs[len(diffs) // 2]
+
+
 def splice_variant_with_era(
     channel: str,
     quality: str,
@@ -843,14 +859,24 @@ def splice_variant_with_era(
             return last_rendered
 
     first_pdt_ms = next((it[4] for it in items if it[4] is not None), int(time.time() * 1000))
-    target_ms = get_channel_timestamp_nonblocking(ch)
+    step_ms = _detect_normal_step_ms(items)
+
+    first_normal_idx = next((i for i, it in enumerate(items) if not is_crea_url(it[3])), None)
+    if first_normal_idx is not None and first_normal_idx > 0:
+        first_normal_ts = extract_dash_ts(items[first_normal_idx][3])
+        if first_normal_ts is not None:
+            target_ms = first_normal_ts - (first_normal_idx * step_ms)
+        else:
+            target_ms = get_channel_timestamp_nonblocking(ch)
+    else:
+        target_ms = get_channel_timestamp_nonblocking(ch)
 
     out: list[str] = list(header)
     cur_ms = first_pdt_ms
     prev_normal_dur: Decimal | None = None
     prev_normal_url: str = ""
     in_crea_block = False
-    crea_index_in_block = 0
+    era_extinf_indices: list[int] = []
 
     for prefix, dur, desc, seg_url, pdt_ms in items:
         is_crea = is_crea_url(seg_url)
@@ -858,44 +884,50 @@ def splice_variant_with_era(
         if is_crea:
             if not in_crea_block:
                 in_crea_block = True
-                crea_index_in_block = 0
+                era_extinf_indices = []
                 if not out or not DISCONT_RE.match(out[-1]):
                     out.append("#EXT-X-DISCONTINUITY")
 
-                # CREA öncesi son segment < 10 sn ise timestamp çıkarıp kalan süreyi hesapla
+                extracted_ts = extract_dash_ts(prev_normal_url) if prev_normal_url else None
                 if prev_normal_dur is not None and MIN_SECONDS < prev_normal_dur < SLOT_SECONDS:
                     era_dur = SLOT_SECONDS - prev_normal_dur
-                    extracted_ts = extract_dash_ts(prev_normal_url)
                     if extracted_ts is not None:
                         target_ms = extracted_ts
                 else:
                     era_dur = SLOT_SECONDS
+                    if extracted_ts is not None:
+                        target_ms = extracted_ts + step_ms
+                    else:
+                        target_ms += step_ms
             else:
                 era_dur = SLOT_SECONDS
-                target_ms += STEP_MS
+                target_ms += step_ms
 
             era_url = build_era_segment_url(ch, quality, target_ms) or seg_url
-            seg_start_ms = pdt_ms if pdt_ms is not None else cur_ms
-            out.append(f"#EXT-X-PROGRAM-DATE-TIME:{format_ms_pdt(seg_start_ms)}")
+            out.append(f"#EXT-X-PROGRAM-DATE-TIME:{format_ms_pdt(cur_ms)}")
             out.append(format_extinf(era_dur, desc))
+            era_extinf_indices.append(len(out) - 1)
             out.append(era_url)
-            cur_ms = seg_start_ms + dur_to_ms(era_dur)
-            crea_index_in_block += 1
+            cur_ms += dur_to_ms(era_dur)
             continue
 
         if in_crea_block:
+            # CREA bloğundan çıkışta normal segment < 10sn ise son ERA segmentinden çıkar
+            if era_extinf_indices and MIN_SECONDS < dur < SLOT_SECONDS:
+                _, last_era_desc = parse_extinf(out[era_extinf_indices[-1]])
+                out[era_extinf_indices[-1]] = format_extinf(SLOT_SECONDS - dur, last_era_desc)
             in_crea_block = False
+            era_extinf_indices = []
             out.append("#EXT-X-DISCONTINUITY")
 
         for tag in prefix:
             if not DISCONT_RE.match(tag) or tag not in out[-1:]:
                 out.append(tag)
 
-        seg_start_ms = pdt_ms if pdt_ms is not None else cur_ms
-        out.append(f"#EXT-X-PROGRAM-DATE-TIME:{format_ms_pdt(seg_start_ms)}")
+        out.append(f"#EXT-X-PROGRAM-DATE-TIME:{format_ms_pdt(cur_ms)}")
         out.append(format_extinf(dur, desc))
         out.append(seg_url)
-        cur_ms = seg_start_ms + dur_to_ms(dur)
+        cur_ms += dur_to_ms(dur)
 
         prev_normal_dur = dur
         prev_normal_url = seg_url
@@ -1069,7 +1101,7 @@ def variant_channel(channel: str, quality: str, ch_name: str | None = None):
                 headers={"Cache-Control": "no-store", "X-Upstream-Source": ercdn_tag},
             )
 
-    # 3) Fallback: Daion + sadeleştirilmiş CREA ERA splice
+    # 3) Fallback: Daion + normal segment timestamp/farkına göre CREA ERA splice
     try:
         source_m3u8, variant_url = _get_variant_cached_swr(channel, quality)
         variant_base_url = variant_url.rsplit("/", 1)[0] + "/"
